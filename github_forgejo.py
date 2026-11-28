@@ -216,8 +216,12 @@ def detect_repository(reference):
     deadline = time.monotonic() + DETECTION_SECONDS
     version_info = _read_json(reference, f"https://{reference.host}/api/v1/version", deadline, MAX_VERSION_BYTES)
     version = version_info.get("version")
+    # Forgejo development builds include both a prerelease suffix and Gitea
+    # compatibility metadata, e.g. 17.0.0-121-39320c0+gitea-1.22.0.
     if (not isinstance(version, str) or len(version) > 128
-            or not re.fullmatch(r"v?\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?", version)):
+            or not re.fullmatch(r"v?[0-9]+\.[0-9]+(?:\.[0-9]+)?"
+                                r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+                                r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", version)):
         raise ValueError(f"{reference.host} does not expose a supported Forgejo/Gitea version API")
     metadata = _read_json(reference, reference.api_url, deadline, MAX_REPOSITORY_BYTES)
     owner = metadata.get("owner")

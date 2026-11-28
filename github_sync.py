@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 import uuid
 import zipfile
@@ -116,8 +117,18 @@ def repository_release_page(repository, page):
     if reference.provider == "github":
         return release_page(reference.owner, reference.name, page)
     request = urllib.request.Request(reference.release_page_url(page), headers=reference.headers)
-    with forgejo.urlopen(request, timeout=30) as response:
-        raw = response.read(8 * 1024 * 1024 + 1)
+    try:
+        with forgejo.urlopen(request, timeout=30) as response:
+            raw = response.read(8 * 1024 * 1024 + 1)
+    except urllib.error.HTTPError as error:
+        error.close()
+        # A disabled releases unit returns 404 on otherwise public Forgejo
+        # repositories. Confirm the capability; never treat arbitrary 404s as
+        # an empty release list (especially during a destructive refresh).
+        if error.code == 404 and forgejo.detect_repository(reference).get("has_releases") is False:
+            raise RuntimeError(f"Releases are disabled for {repository} on {reference.host}; "
+                               "the source checkout can still sync, but releases cannot be refreshed.") from None
+        raise
     if len(raw) > 8 * 1024 * 1024:
         raise RuntimeError(f"{reference.host} release metadata exceeds the supported size")
     releases = json.loads(raw)
@@ -411,8 +422,13 @@ def _sync(repository, asset_patterns, last, branch=None, source_only=False, repo
           prerelease_last=None, release_policy=None, before_releases=None):
     reference = parse_repository(repository)
     repository = reference.key
+    releases_disabled = False
     if reference.provider != "github":
-        forgejo.detect_repository(reference)
+        metadata = forgejo.detect_repository(reference)
+        releases_disabled = metadata.get("has_releases") is False
+        if releases_disabled and before_releases is not None:
+            raise RuntimeError(f"Releases are disabled for {repository} on {reference.host}; "
+                               "existing release downloads were not changed.")
     source = reference.source_path(BASE)
     releases_root = reference.releases_path(BASE)
     download_options = ({"headers": reference.headers,
@@ -498,6 +514,13 @@ def _sync(repository, asset_patterns, last, branch=None, source_only=False, repo
         emit(f"{datetime.now(timezone.utc).isoformat()} {repository} "
              f"branch={selected_branch} source={'updated' if initial or before != after else 'unchanged'} "
              f"{after} lfs={lfs_status} releases=skipped")
+        return
+
+    if releases_disabled:
+        if progress:
+            progress.plan(0)
+        emit(f"{repository} source={'updated' if initial or before != after else 'unchanged'} {after} "
+             f"lfs={lfs_status}; releases are disabled on {reference.host}, retaining existing downloads")
         return
 
     releases_root.mkdir(exist_ok=True)

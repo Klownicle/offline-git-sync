@@ -118,8 +118,7 @@ def preview(repository, last, source_only=False, include_prereleases=False, *,
                                     stable_last=stable_last, prerelease_last=prerelease_last)
     policy = (default_release_policy() if release_policy is _NEW_POLICY else
               normalize_release_policy(release_policy) if release_policy is not None else None)
-    if reference.provider != "github":
-        forgejo.detect_repository(reference)
+    metadata = forgejo.detect_repository(reference) if reference.provider != "github" else None
     result = {"repository": repository, "last": last, "source_only": source_only,
               "include_prereleases": include_prereleases, **limits,
               "release_policy": policy, "effective_policy": policy,
@@ -128,6 +127,10 @@ def preview(repository, last, source_only=False, include_prereleases=False, *,
               "releases": [], "fetched_at": datetime.now(timezone.utc).isoformat(), "message": ""}
     if source_only:
         result["message"] = "Source-only syncs update the source checkout without downloading release assets or source ZIPs."
+        return result
+    if metadata is not None and metadata.get("has_releases") is False:
+        result["message"] = (f"This repository has releases disabled on {reference.host}. "
+                             "The source checkout will still sync; existing release downloads are retained.")
         return result
 
     reader, published = _MetadataReader(), []
