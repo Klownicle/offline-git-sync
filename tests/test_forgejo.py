@@ -47,12 +47,46 @@ class DiscoveryTests(unittest.TestCase):
         self.assertTrue(all(0 < call.kwargs["timeout"] <= 10 for call in self.open.call_args_list))
 
     def test_rejects_invalid_version_before_repository_request(self):
-        for version in (None, "not-forgejo", "17.0.1\nInjected", {}, "1" * 129):
+        for version in (None, True, 17, "not-forgejo", "17.0.1\nInjected", {}, "1" * 129,
+                        "17.0.0+gitea-1.22.0+extra", "17.0.0-", "17.0.0+", "17.0.0-rc..1",
+                        "17.0.0+build.", "17.0.0 dev+gitea-1.22.0", "17.0.0\x00", "１７.０.０"):
             self.open.reset_mock()
             self.open.return_value = response({"version": version})
             with self.subTest(version=version), self.assertRaisesRegex(ValueError, "version API"):
                 forgejo.detect_repository(REFERENCE)
             self.open.assert_called_once()
+
+    def test_accepts_stable_legacy_and_combined_development_versions(self):
+        versions = ("1.22", "1.22.0", "v1.22.0", "1.21.7-0", "1.18.0+1",
+                    "17.0.1+gitea-1.22.0", "17.0.0-rc.1", "17.0.0-dev-abcdef+gitea-1.22.0",
+                    "17.0.0-121-39320c0+gitea-1.22.0", "v17.0.0-rc.1+build.42")
+        for version in versions:
+            with self.subTest(version=version):
+                self.open.side_effect = [response({"version": version}), response(repository())]
+                result = forgejo.detect_repository(REFERENCE)
+                self.assertEqual(result["server_version"], version)
+                self.assertEqual(result["clone_url"], REFERENCE.clone_url)
+
+    def test_codeberg_development_version_identifies_project_507(self):
+        reference = parse_repository("https://codeberg.org/507kaz/Project-507")
+        # Minimal public fields from Codeberg's API on 2026-11-28.
+        metadata = {"id": 2956141, "name": "Project-507", "full_name": "507kaz/Project-507",
+                    "owner": {"login": "507kaz"}, "private": False,
+                    "clone_url": "https://codeberg.org/507kaz/Project-507.git", "default_branch": "main"}
+        self.open.side_effect = [response({"version": "17.0.0-121-39320c0+gitea-1.22.0"}), response(metadata)]
+        result = forgejo.detect_repository(reference)
+        self.assertEqual(result["full_name"], reference.slug)
+        self.assertEqual(result["compatible_family"], "forgejo-gitea")
+        self.assertEqual([call.args[0].full_url for call in self.open.call_args_list],
+                         ["https://codeberg.org/api/v1/version", reference.api_url])
+
+    def test_combined_version_still_requires_matching_public_repository(self):
+        for changes in ({"private": True}, {"full_name": "other/Longshot"},
+                        {"clone_url": "https://other.example.org/MagicBeanDev/Longshot.git"}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.open.side_effect = [response({"version": "17.0.0-121-39320c0+gitea-1.22.0"}),
+                                         response(repository(**changes))]
+                forgejo.detect_repository(REFERENCE)
 
     def test_rejects_private_wrong_or_incomplete_repository_identity(self):
         for changes in ({"private": True}, {"private": None}, {"id": True}, {"id": 0},

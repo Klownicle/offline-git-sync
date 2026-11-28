@@ -7,7 +7,8 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+import urllib.error
 import urllib.request
 
 import github_asset_preview as preview
@@ -212,6 +213,52 @@ class GenericIntegrationTests(unittest.TestCase):
         self.assertEqual(guarded.call_args.args[0].full_url,
                          URL.replace("/MagicBeanDev/", "/api/v1/repos/MagicBeanDev/") + "/releases?limit=100&page=3")
         self.assertEqual(result[0]["zipball_url"], self.reference.api_url + "/archive/v1.zip")
+
+    def test_disabled_releases_still_update_source_and_preserve_old_downloads(self):
+        self.detect.return_value["has_releases"] = False
+        git = self.fake_git()
+        old = self.local_release(KEY)
+        before = {path.name: path.read_bytes() for path in old.iterdir()}
+        progress = Mock()
+        with patch.object(sync, "repository_release_page") as pages, \
+                patch.object(sync, "prune_old_releases") as prune, \
+                patch.object(sync, "download_asset") as download:
+            sync._sync(KEY, ["*win*"], 1, progress=progress)
+        self.assertTrue(any("fetch" in call.args[0] for call in git.call_args_list))
+        self.assertEqual({path.name: path.read_bytes() for path in old.iterdir()}, before)
+        pages.assert_not_called()
+        prune.assert_not_called()
+        download.assert_not_called()
+        progress.plan.assert_called_once_with(0)
+
+    def test_disabled_releases_do_not_create_an_empty_release_folder(self):
+        self.detect.return_value["has_releases"] = False
+        self.fake_git()
+        sync._sync(KEY, ["*win*"], 1)
+        self.assertFalse(self.reference.releases_path(self.base).exists())
+
+    def test_disabled_releases_refuse_refresh_before_git_or_deletion_callback(self):
+        self.detect.return_value["has_releases"] = False
+        old = self.local_release(KEY)
+        callback = Mock()
+        with patch.object(sync, "git_executable") as git, self.assertRaisesRegex(RuntimeError, "disabled"):
+            sync._sync(KEY, ["*win*"], 1, before_releases=callback)
+        git.assert_not_called()
+        callback.assert_not_called()
+        self.assertTrue((old / "app-win.zip").exists())
+
+    def test_release_404_explains_disabled_unit_without_treating_other_404s_as_empty(self):
+        for capability in (False, True, None):
+            with self.subTest(capability=capability):
+                self.detect.return_value["has_releases"] = capability
+                error = urllib.error.HTTPError(self.reference.api_url, 404, "missing", {}, None)
+                with patch.object(forgejo, "urlopen", side_effect=error):
+                    if capability is False:
+                        with self.assertRaisesRegex(RuntimeError, "Releases are disabled"):
+                            sync.repository_release_page(KEY, 1)
+                    else:
+                        with self.assertRaises(urllib.error.HTTPError):
+                            sync.repository_release_page(KEY, 1)
 
     def test_generic_release_metadata_is_bounded_before_decoding(self):
         with patch.object(forgejo, "urlopen", return_value=io.BytesIO(b" " * (8 * 1024 * 1024 + 1))):
