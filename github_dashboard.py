@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.request
 from github_https import urlopen
-from github_sources import parse_repository
+from github_sources import parse_repository, remote_for
 
 
 class LockBusy(TimeoutError):
@@ -103,9 +103,27 @@ def read_metadata(base, repository):
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
 
 
+def cache_remote_description(base, repository, remote, metadata):
+    """Use the verified response without carrying cache validators across hosts."""
+    description = metadata.get("description")
+    value = {"remote_repository": remote.key, "checked_at": now(),
+             "description": description[:4096] if isinstance(description, str) else ""}
+    atomic_write(metadata_path(base, repository), json.dumps(value, indent=2))
+
+
+def current_progress(job, progress):
+    """Keep progress from a previous address out of the new address's result."""
+    if progress and job.get("address_changed_at") and (
+            progress.get("queued_at") or "") < job["address_changed_at"]:
+        return None
+    return progress
+
+
 def refresh_metadata(base, repository, headers=None):
     """Cache public descriptions separately from run state; retry failures next sync."""
     metadata = read_metadata(base, repository)
+    if metadata.get("remote_repository", repository) != repository:
+        metadata = {}
     if metadata.get("checked_at"):
         elapsed = datetime.now(timezone.utc) - datetime.fromisoformat(metadata["checked_at"])
         if 0 <= elapsed.total_seconds() < 86400:
@@ -273,19 +291,26 @@ def snapshot(base):
     bootstrap(base, jobs)
     rows = []
     for repo, job in jobs.items():
-        remote = parse_repository(repo, allow_url=False)
+        local = parse_repository(repo, allow_url=False)
+        remote = remote_for(repo, job)
         state = read_state(base, repo)
+        changed_at = job.get("address_changed_at")
+        pending = bool(changed_at and state.get("run_address_changed_at") != changed_at)
+        if pending:
+            state.update(status="unknown", error=None, warnings=[], suggested_url=None, phase=None)
         if state.get("status") == "running":
             identity = process_identity(state.get("pid", 0)) if state.get("pid") else None
             if not identity or identity != state.get("process_identity"):
                 state.update(status="interrupted",
                              error="The sync process stopped without recording a result.")
-        source = remote.source_path(base)
+        source = local.source_path(base)
         if not state.get("branch") and (source / ".git" / "HEAD").is_file():
             head = (source / ".git" / "HEAD").read_text(encoding="utf-8").strip()
             if head.startswith("ref: refs/heads/"):
                 state["branch"] = head.removeprefix("ref: refs/heads/")
         metadata = read_metadata(base, repo)
+        if metadata.get("remote_repository", repo) != remote.key:
+            metadata = {}
         try:
             local_releases = inventory(base, repo)
         except (OSError, ValueError) as error:
@@ -295,17 +320,19 @@ def snapshot(base):
         except (OSError, ValueError) as error:
             release_catalog = {"types": [], "error": str(error)}
         rows.append({**state, "repository": repo, "config": job,
+                     "remote_repository": remote.key, "address_changed_at": changed_at,
+                     "address_pending": pending,
                      "web_url": remote.web_url, "host": remote.host,
                      "provider": remote.provider, "owner": remote.owner, "name": remote.name,
                      "description": metadata.get("description", ""),
                      "inventory": local_releases,
                      "release_types": release_catalog.get("types", []),
                      "catalog_error": release_catalog.get("error"),
-                     "first_sync": first_sync_snapshot(base, repo),
+                     "first_sync": current_progress(job, first_sync_snapshot(base, repo)),
                      "size": sync_size(base, repo),
                      "checkout_exists": (source / ".git").is_dir(),
                      "source_url": source.as_uri(),
-                     "releases_url": remote.releases_path(base).as_uri()})
+                     "releases_url": local.releases_path(base).as_uri()})
     return {"generated_at": now(), "rows": rows}
 
 
@@ -349,6 +376,7 @@ class Report:
             bootstrap(self.base, {**jobs, self.repository: self.job})
             self.state = read_state(self.base, self.repository)
             self.state.update(repository=self.repository, status="running", started_at=now(),
+                              run_address_changed_at=self.job.get("address_changed_at"), suggested_url=None,
                               pid=os.getpid(), process_identity=process_identity(os.getpid()),
                               phase="Fetching source", warnings=[], error=None, imported=False)
             self.persist()
@@ -413,6 +441,7 @@ class Report:
             self.state.update(status="failed" if error else
                               ("warning" if self.state.get("warnings") else "success"),
                               finished_at=now(), error=str(error) if error else None,
+                              suggested_url=getattr(error, "suggested_url", None),
                               phase="Finished", last_run_changed=bool(summarize(self.change)))
             if not error:
                 self.state["last_success_at"] = self.state["finished_at"]
@@ -454,6 +483,14 @@ dialog{border:1px solid var(--line);border-radius:14px;width:min(660px,calc(100%
 .note{font-size:11px;color:var(--muted);margin-top:6px}.problem{font-size:12px;color:#9b4334;background:#fff5ef;padding:9px 11px;border-radius:6px;margin-top:9px;overflow-wrap:anywhere;white-space:pre-wrap;max-height:150px;overflow:auto}
 details{margin-top:8px;font-size:12px}summary{cursor:pointer;color:var(--green);width:fit-content}details ul{margin:8px 0;padding-left:18px}details li{padding:3px 0;overflow-wrap:anywhere}.detail-links{display:flex;gap:14px;margin-top:10px}a{color:var(--green)}
 .empty{text-align:center;padding:50px;color:var(--muted)}footer{display:flex;justify-content:space-between;gap:15px;color:var(--muted);font-size:11px;padding-top:18px}.footer-links{white-space:nowrap}
+.pending{color:#245ca0;background:#e6effa}.redirect-action{margin-top:8px;font-size:12px;padding:6px 10px}
+#address-editor{margin:0;overflow-wrap:anywhere}#address-editor>summary{font-size:14px;font-weight:650}
+#address-editor code{display:block;user-select:all;direction:ltr;unicode-bidi:isolate;color:var(--ink);margin:3px 0 10px}
+.address-options{display:flex;flex-wrap:wrap;gap:8px;align-items:end;margin-top:14px}
+.address-options label{min-width:0;flex:1 1 290px}.address-options input{min-width:0}
+#address-review{margin-top:12px;border:1px solid #cbded3;border-radius:8px;padding:14px;background:#f4f9f5}
+#address-review .address-target{font-size:14px;color:var(--green);font-weight:650}
+#address-review .address-trust{color:#795315;background:#fff0cf;padding:10px;border-radius:6px}
 @media(max-width:780px){header{padding:25px 20px}h1{font-size:30px}main{padding:20px 14px}.stats{grid-template-columns:repeat(2,1fr);gap:10px}.stat{padding:12px 16px}.toolbar{align-items:flex-start;flex-direction:column}.controls{width:100%}input{flex:1;min-width:150px}.top{align-items:flex-start}.live{font-size:10px}footer{flex-direction:column}.form-grid{grid-template-columns:1fr}.field input{min-width:0}.cleanup-controls{align-items:end;flex-wrap:wrap}.cleanup-controls input{min-width:0}.modal-head{padding:18px}.modal-body{padding:0 18px 18px}
 table{min-width:0;display:block}thead{display:none}tbody,tr,td{display:block;width:100%}tr{padding:16px 18px;border-bottom:1px solid var(--line)}tr:last-child{border-bottom:0}td{padding:5px 0;border:0}td:nth-child(3):before,td:nth-child(4):before,td:nth-child(5):before{display:block;font-size:10px;color:var(--muted);letter-spacing:.08em;margin:8px 0 5px}td:nth-child(3):before{content:"SYNC SIZE"}td:nth-child(4):before{content:"LAST SYNC COMPLETED"}td:nth-child(5):before{content:"LAST CHANGE"}}
 </style></head><body>
@@ -464,7 +501,7 @@ table{min-width:0;display:block}thead{display:none}tbody,tr,td{display:block;wid
 <div class="stat"><span>SYNCING NOW</span><strong id="running">—</strong></div>
 <div class="stat"><span>NEED ATTENTION</span><strong id="attention">—</strong></div>
 <div class="stat"><span>CHANGED IN THE LAST 24H</span><strong id="changed">—</strong></div></section>
-<div id="static-notice" class="notice" hidden><strong>Manage syncs from the local dashboard</strong><p>This file shows the latest saved snapshot. To add a sync, edit asset patterns, change schedules, clean up releases, archive, or delete a sync, double-click <code>Open dashboard.vbs</code> in the application folder in File Explorer. <a href="Open%20dashboard.vbs">Open dashboard launcher</a> (your browser may download the launcher).</p><p>You can also run <code>python .\github_sync.py dashboard --open</code> in PowerShell from the application folder.</p></div>
+<div id="static-notice" class="notice" hidden><strong>Manage syncs from the local dashboard</strong><p>This file shows the latest saved snapshot. To add a sync, change its address, edit asset patterns, change schedules, clean up releases, archive, or delete a sync, double-click <code>Open dashboard.vbs</code> in the application folder in File Explorer. <a href="Open%20dashboard.vbs">Open dashboard launcher</a> (your browser may download the launcher).</p><p>You can also run <code>python .\github_sync.py dashboard --open</code> in PowerShell from the application folder.</p></div>
 <div id="notice" class="status-message" role="status" hidden></div>
 <div id="notice-warning" class="status-message caution" role="status" hidden></div>
 <div class="toolbar"><div><h2>Repository activity</h2><div class="subtitle" id="count"></div></div><div class="controls">
@@ -476,7 +513,23 @@ table{min-width:0;display:block}thead{display:none}tbody,tr,td{display:block;wid
 <footer><div id="generated"></div><div class="footer-links"><a href="README.md">Usage guide</a> &nbsp; / &nbsp; <a href="sync.log">Full sync log</a></div></footer>
 <p class="note">Times use your browser’s local timezone. “Last change” is when a change was downloaded, not the upstream commit date. Local counts include recognized releases saved from earlier syncs, independently of the current release selection. Archived syncs keep their files and history; their scheduled task is removed. Sync Size is the sum of file sizes in the source checkout (including Git history) and all local release folders. Sizes refresh at most once per minute, and after syncs or cleanup; linked folders are excluded.</p>
 </main>
-<dialog id="manage-dialog" aria-labelledby="manage-title"><div class="modal-head"><div><div id="manage-brand" class="brand" style="color:var(--green)">MANAGE SYNC</div><h2 id="manage-title"></h2><div id="manage-state" class="modal-info"></div></div><button type="button" id="manage-close" class="close" aria-label="Close management">×</button></div><div class="modal-body"><div id="manage-error" class="problem modal-error" role="alert" hidden></div><details id="manage-task-diagnostics" class="task-diagnostics" hidden><summary>Scheduled task details</summary><p id="manage-task-help"></p><p>Your unsaved edits are still in the form. After reviewing the task’s Actions in Windows Task Scheduler, retry <strong>Save asset patterns</strong>.</p><pre id="manage-task-details"></pre><button type="button" id="manage-copy-task">Copy task details</button><p id="manage-copy-status" role="status" hidden></p><textarea id="manage-copy-fallback" aria-label="Task details to copy" readonly rows="9" hidden></textarea></details><div id="manage-content"></div></div></dialog>
+<dialog id="manage-dialog" aria-labelledby="manage-title"><div class="modal-head"><div><div id="manage-brand" class="brand" style="color:var(--green)">MANAGE SYNC</div><h2 id="manage-title"></h2><div id="manage-state" class="modal-info"></div></div><button type="button" id="manage-close" class="close" aria-label="Close management">×</button></div><div class="modal-body"><div id="manage-error" class="problem modal-error" role="alert" hidden></div><details id="manage-task-diagnostics" class="task-diagnostics" hidden><summary>Scheduled task details</summary><p id="manage-task-help"></p><p>Your unsaved edits are still in the form. After reviewing the task’s Actions in Windows Task Scheduler, retry <strong>Save asset patterns</strong>.</p><pre id="manage-task-details"></pre><button type="button" id="manage-copy-task">Copy task details</button><p id="manage-copy-status" role="status" hidden></p><textarea id="manage-copy-fallback" aria-label="Task details to copy" readonly rows="9" hidden></textarea></details>
+<details id="address-editor" class="modal-section" hidden>
+<summary>Change sync address</summary>
+<div id="address-controls">
+<p>Current address<code id="address-current"></code></p>
+<p id="address-hint">Check whether the repository has moved, or enter its new address. You’ll review the destination before anything changes.</p>
+<button id="address-detect" type="button">Check for redirect</button>
+<form id="address-form" class="address-options">
+<label class="field">New repository URL<input id="address-input" type="url" required maxlength="512" placeholder="https://host/owner/repository" autocomplete="off" spellcheck="false"></label>
+<button type="submit">Review address</button>
+</form>
+<p>Use a public HTTPS URL on GitHub or a compatible Forgejo or Gitea server.</p>
+<div id="address-checking" class="inline-status" role="status" hidden></div>
+</div>
+<div id="address-review" aria-live="polite" hidden></div>
+</details>
+<div id="manage-content"></div></div></dialog>
 <dialog id="asset-dialog" aria-labelledby="asset-title"><div class="modal-head"><div><div class="brand" style="color:var(--green)">ASSET PREVIEW</div><h2 id="asset-title">Release assets</h2><div id="asset-context" class="modal-info"></div></div><button type="button" id="asset-close" class="close" aria-label="Close asset preview">×</button></div><div class="modal-body"><section class="modal-section"><h3>Try your asset patterns</h3><p class="asset-caption">All release assets are shown below. Assets matching any valid pattern are highlighted as you type. Changes stay in your unsaved form when you close this preview.</p><div id="asset-editor"></div><div id="asset-pattern-warning" class="problem" role="status" hidden></div></section><div id="asset-loading" class="asset-message" role="status" hidden>Loading release assets from the repository…</div><div id="asset-error" class="problem" role="alert" hidden></div><div class="asset-actions"><button type="button" id="asset-retry" hidden>Retry preview</button><button type="button" id="asset-return">Back to sync editor</button></div><div id="asset-summary" class="asset-summary" role="status" hidden></div><div id="asset-results"></div></div></dialog>
 <script type="application/json" id="data">__PAYLOAD__</script><script type="application/json" id="management">__MANAGEMENT__</script><script>
 let data=JSON.parse(document.getElementById('data').textContent);
@@ -486,14 +539,14 @@ const date=s=>s?new Date(s):null;
 const exact=s=>s&&Number.isFinite(+new Date(s))?new Date(s).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'}):'Not recorded';
 function ago(s){if(!s||!Number.isFinite(+date(s)))return 'Not recorded';const seconds=Math.max(0,(Date.now()-date(s))/1000);if(seconds<60)return 'Just now';if(seconds<3600)return `${Math.floor(seconds/60)}m ago`;if(seconds<86400)return `${Math.floor(seconds/3600)}h ago`;return `${Math.floor(seconds/86400)}d ago`}
 const activeFirst=p=>p&&['queued','running'].includes(p.status);
-const archived=r=>Boolean(r.config?.archived), statusOf=r=>archived(r)?'archived':activeFirst(r.first_sync)?'running':latestResultStatus(r);
+const archived=r=>Boolean(r.config?.archived), statusOf=r=>archived(r)?'archived':activeFirst(r.first_sync)?'running':r.address_pending?'pending':latestResultStatus(r);
 function latestResultStatus(r){const p=r.first_sync,reported=r.status||'unknown';if(reported==='running'||p?.kind!=='refresh_releases'||!['failed','interrupted'].includes(p.status))return reported;const progressAt=Date.parse(p.finished_at||p.updated_at||p.queued_at||'')||0,reportAt=Math.max(Date.parse(r.finished_at||'')||0,Date.parse(r.started_at||'')||0);return progressAt&&progressAt>=reportAt?p.status:reported}
 function needs(r){return ['warning','failed','interrupted','unknown'].includes(statusOf(r))}
-const labels={success:'Successful',running:'Syncing',warning:'Warning',failed:'Failed',interrupted:'Interrupted',unknown:'No result yet',archived:'Archived'};
+const labels={success:'Successful',running:'Syncing',warning:'Warning',failed:'Failed',interrupted:'Interrupted',unknown:'No result yet',archived:'Archived',pending:'Address updated'};
 const inventoryOf=r=>r.inventory||{count:null,releases:[],skipped:[]};
 function canonicalPublicHost(host){if(typeof host!=='string'||host!==host.toLowerCase()||host.length>253||/[^a-z0-9.-]/.test(host))return false;const labels=host.split('.');if(labels.length<2||labels.some(label=>!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))||!/^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/.test(labels.at(-1))||/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(labels[0]))return false;return !['localhost','local','localdomain','internal','intranet','lan','home','home.arpa','test','invalid','example','onion'].some(suffix=>host===suffix||host.endsWith('.'+suffix))}
 function canonicalRepositoryPart(value){return typeof value==='string'&&value.length>=1&&value.length<=100&&!/[^A-Za-z0-9_.-]/.test(value)&&value!=='.'&&value!=='..'&&!value.endsWith('.')&&!/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(value)}
-function repositoryInfo(row){const key=String(row.repository||''),parts=key.split('/'),forgejo=parts.length===3,host=forgejo?parts[0]:'github.com',owner=parts[forgejo?1:0],name=parts[forgejo?2:1];const valid=(parts.length===2||forgejo&&host!=='github.com'&&canonicalPublicHost(host))&&canonicalRepositoryPart(owner)&&canonicalRepositoryPart(name)&&(forgejo?/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(owner):/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(owner));if(!valid)return {host:'',owner:'',name:key||'Unknown repository',provider:'unknown',web_url:''};return {host,owner,name,provider:forgejo?'forgejo':'github',web_url:`https://${host}/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`}}
+function repositoryInfo(row){const key=String(row.remote_repository??row.repository??''),parts=key.split('/'),forgejo=parts.length===3,host=forgejo?parts[0]:'github.com',owner=parts[forgejo?1:0],name=parts[forgejo?2:1];const valid=(parts.length===2||forgejo&&host!=='github.com'&&canonicalPublicHost(host))&&canonicalRepositoryPart(owner)&&canonicalRepositoryPart(name)&&(forgejo?/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(owner):/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(owner));if(!valid)return {host:'',owner:'',name:key||'Unknown repository',provider:'unknown',web_url:''};return {host,owner,name,provider:forgejo?'forgejo':'github',web_url:`https://${host}/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`}}
 function hostBadgeHTML(row){const remote=repositoryInfo(row);return `<div class="host-badge${remote.provider==='forgejo'?' forgejo':''}" title="${esc(remote.host)}">${remote.provider==='forgejo'?'Forgejo / Gitea · '+esc(remote.host):remote.provider==='github'?'GitHub':'Invalid repository'}</div>`}
 function repositoryLinkHTML(row){const remote=repositoryInfo(row);return remote.web_url?`<a href="${esc(remote.web_url)}" target="_blank" rel="noreferrer">${esc(remote.name)}</a>`:esc(remote.name)}
 function commitLink(row,revision,label){const text=label??String(revision||'').slice(0,12),url=repositoryInfo(row).web_url;if(!url||!/^[0-9a-f]{7,40}$/i.test(revision||''))return esc(text);return `<a href="${esc(url+'/commit/'+revision)}" target="_blank" rel="noreferrer">${esc(text)}</a>`}
@@ -518,11 +571,21 @@ function scheduleText(r){if(archived(r))return 'Schedule removed';const s=schedu
 function formatBytes(bytes){if(!Number.isFinite(bytes)||bytes<0)return 'Unavailable';if(bytes===0)return '0 B';const units=['B','KiB','MiB','GiB','TiB','PiB'],i=Math.min(Math.floor(Math.log(bytes)/Math.log(1024)),units.length-1);return `${(bytes/1024**i).toLocaleString(undefined,{maximumFractionDigits:i===0?0:2})} ${units[i]}`}
 function sizeValue(r){return !r.size?.pending&&Number.isFinite(r.size?.total_bytes)?r.size.total_bytes:null}
 function newestProgress(current,incoming){if(!current)return incoming||null;if(!incoming)return current;const currentTime=Date.parse(current.updated_at||current.queued_at||'')||0,incomingTime=Date.parse(incoming.updated_at||incoming.queued_at||'')||0;if(incomingTime<currentTime)return current;if(incomingTime===currentTime&&current.id===incoming.id&&!activeFirst(current)&&activeFirst(incoming))return current;return incoming}
-function acceptSnapshot(incoming){const previous=new Map(data.rows.map(row=>[row.repository,row.first_sync]));incoming.rows.forEach(row=>{row.first_sync=newestProgress(previous.get(row.repository),row.first_sync)});data=incoming;updateAssetCleanupAvailability();updateReleaseRefreshAvailability()}
+function acceptSnapshot(incoming){const previous=new Map(data.rows.map(row=>[row.repository,row]));incoming.rows.forEach(row=>{const prior=previous.get(row.repository);if(prior?.address_changed_at===row.address_changed_at)row.first_sync=newestProgress(prior?.first_sync,row.first_sync)});data=incoming;updateAssetCleanupAvailability();updateReleaseRefreshAvailability()}
 function firstSyncHTML(p){if(!p)return '';const active=activeFirst(p),label=p.kind==='refresh_releases'?'Refresh releases':'First sync',terminal={success:label+' complete',warning:label+' finished with warnings',failed:label+' failed',interrupted:label+' interrupted'},title=active?label+' in progress':terminal[p.status]||label;const stage={queued:'Waiting to start',source:'Syncing source files',lfs:'Syncing Git LFS files',releases:'Finding releases',downloads:'Downloading release files',cleanup:'Finishing release cleanup',finished:'Finished'},phase=p.phase||stage[p.stage]||'Preparing sync';const total=Number.isFinite(p.files_total)&&p.files_total>0?p.files_total:null,done=Number.isFinite(p.files_completed)?Math.max(0,p.files_completed):0;const measured=active&&p.stage==='downloads'&&total!==null;const bar=active?`<progress aria-label="${esc(label)} progress"${measured?` max="${total}" value="${Math.min(done,total)}"`:''}></progress>`:p.status==='success'?`<progress aria-label="${esc(label)} complete" max="1" value="1"></progress>`:'';const counts=total!==null?`${done.toLocaleString()} of ${total.toLocaleString()} release files completed`:'';const downloading=active&&p.stage==='downloads'&&p.current_file,knownBytes=Number.isFinite(p.bytes_total)&&p.bytes_total>0,transferred=Number.isFinite(p.bytes_downloaded)?Math.max(0,p.bytes_downloaded):null;const bytes=downloading&&transferred!==null?`${formatBytes(transferred)}${knownBytes?' of '+formatBytes(p.bytes_total):''} in current file`:'';const byteBar=downloading&&knownBytes&&transferred!==null?`<progress aria-label="Current file download progress" max="${p.bytes_total}" value="${Math.min(transferred,p.bytes_total)}"></progress>`:'';return `<strong>${esc(title)}</strong><div class="progress-phase">${esc(phase)}</div>${bar}${counts?`<small>${esc(counts)}</small>`:''}${active&&p.current_release?`<small>Release: ${esc(p.current_release)}</small>`:''}${active&&p.current_file?`<small>${esc(p.current_file)}</small>`:''}${byteBar}${bytes?`<small>${esc(bytes)}</small>`:''}${p.error?`<div class="problem">${esc(p.error)}</div>`:''}${!active&&p.finished_at?`<small>${esc(exact(p.finished_at))}</small>`:''}`}
-function paintProgress(){const rows=new Map(data.rows.map(row=>[row.repository,row]));document.querySelectorAll('[data-first-sync]').forEach(element=>{const progress=rows.get(element.dataset.firstSync)?.first_sync;element.hidden=!progress;element.innerHTML=firstSyncHTML(progress)});$('running').textContent=data.rows.filter(row=>statusOf(row)==='running').length;$('attention').textContent=data.rows.filter(needs).length}
+function paintProgress(){const rows=new Map(data.rows.map(row=>[row.repository,row]));document.querySelectorAll('[data-first-sync]').forEach(element=>{const progress=visibleProgress(rows.get(element.dataset.firstSync));element.hidden=!progress;element.innerHTML=firstSyncHTML(progress)});$('running').textContent=data.rows.filter(row=>statusOf(row)==='running').length;$('attention').textContent=data.rows.filter(needs).length}
 function sizeHTML(r){const s=r.size;if(sizeValue(r)===null)return `<div class="sync-size">${s?.pending?'Calculating…':'Unavailable'}</div>`;const total=`${s.complete?'':'≥ '}${formatBytes(s.total_bytes)}`,note=s.complete?(s.stale?'Cached size':''):'Partial size · some files could not be counted';return `<div class="sync-size" title="${esc(s.total_bytes.toLocaleString()+' bytes counted')}">${esc(total)}</div><div class="size-breakdown">Source + Git: ${esc(formatBytes(s.source_bytes))}<br>All releases: ${esc(formatBytes(s.releases_bytes))}</div>${note?`<div class="note" title="${esc((s.errors||[]).join('; '))}">${esc(note)}</div>`:''}`}
-function compareRows(a,b,sort){if(sort==='size-desc'||sort==='size-asc'){const x=sizeValue(a),y=sizeValue(b);if(x===null||y===null)return x===y?a.repository.localeCompare(b.repository):x===null?1:-1;return (sort==='size-desc'?y-x:x-y)||a.repository.localeCompare(b.repository)}return (sort==='name'?a.repository.localeCompare(b.repository):((date(sort==='sync'?b.finished_at:b.last_change?.at)||0)-(date(sort==='sync'?a.finished_at:a.last_change?.at)||0)))||a.repository.localeCompare(b.repository)}
+function compareRows(a,b,sort){
+  const byName=()=>(a.remote_repository||a.repository).localeCompare(b.remote_repository||b.repository);
+  if(sort==='name')return byName();
+  if(sort==='size-desc'||sort==='size-asc'){
+    const x=sizeValue(a),y=sizeValue(b);
+    if(x===null||y===null)return x===y?byName():x===null?1:-1;
+    return (sort==='size-desc'?y-x:x-y)||byName();
+  }
+  const timestamp=row=>date(sort==='sync'?row.finished_at:row.last_change?.at)||0;
+  return timestamp(b)-timestamp(a)||byName();
+}
 function loadUI(){try{return JSON.parse(localStorage.getItem('git-sync-view')||'{}')}catch{return {}}}
 let ui=loadUI();['search','filter','sort'].forEach(id=>{if(ui[id])$(id).value=ui[id]});
 function saveUI(){ui={...ui,search:$('search').value,filter:$('filter').value,sort:$('sort').value,scroll:scrollY};try{localStorage.setItem('git-sync-view',JSON.stringify(ui))}catch{}}
@@ -532,23 +595,23 @@ function draw(){
 const query=$('search').value.toLowerCase(), filter=$('filter').value, sort=$('sort').value;
 const all=data.rows;$('total').textContent=all.length;$('running').textContent=all.filter(r=>statusOf(r)==='running').length;$('attention').textContent=all.filter(needs).length;
 $('changed').textContent=all.filter(r=>r.last_change?.at&&Date.now()-date(r.last_change.at)<86400000).length;
-const rows=all.filter(r=>`${r.repository} ${repositoryInfo(r).host} ${r.description||''}`.toLowerCase().includes(query)&&(filter==='all'||(filter==='attention'?needs(r):filter==='active'?!archived(r):statusOf(r)===filter)));
+const rows=all.filter(r=>`${r.repository} ${r.remote_repository||''} ${repositoryInfo(r).web_url} ${r.description||''}`.toLowerCase().includes(query)&&(filter==='all'||(filter==='attention'?needs(r):filter==='active'?!archived(r):statusOf(r)===filter)));
 rows.sort((a,b)=>compareRows(a,b,sort));
 $('count').textContent=`${rows.length} of ${all.length} repositories · ${all.filter(archived).length} archived`;$('empty').hidden=rows.length>0;
 $('rows').innerHTML=rows.map(r=>{
 const remote=repositoryInfo(r), {owner,name}=remote, c=r.last_change, source=c?.source, cfg=r.config||{}, inv=inventoryOf(r);
-const status=statusOf(r), notes=r.error?[r.error]:(r.warnings||[]), commits=source?.commits||[], files=c?.downloads||[];
+const status=statusOf(r), notes=r.address_pending?[]:r.error?[r.error]:(r.warnings||[]), commits=source?.commits||[], files=c?.downloads||[];
 const summary=c?.summary||'No change recorded yet', branch=r.branch||cfg.branch||'Default branch';
 const mode=cfg.source_only?'Source only':`Source + ${releaseSelectionText(cfg,r.release_types)}`;
-const latest=archived(r)?`<div class="note">Files and history kept.<br>Last result: ${esc(labels[r.status]||r.status||'No result yet')}</div>`:r.status==='running'?`<div class="note">${esc(r.phase||'Syncing')}<br>Started ${esc(ago(r.started_at))}</div>`:(r.last_run_changed===false?'<div class="note">No new changes</div>':'');
+const latest=r.address_pending?`<div class="note">${archived(r)?'Address updated. Stays archived until resumed.':'Waiting for the next sync.'}</div>`:archived(r)?`<div class="note">Files and history kept.<br>Last result: ${esc(labels[r.status]||r.status||'No result yet')}</div>`:r.status==='running'?`<div class="note">${esc(r.phase||'Syncing')}<br>Started ${esc(ago(r.started_at))}</div>`:(r.last_run_changed===false?'<div class="note">No new changes</div>':'');
 const details=[...commits.map(v=>`<li>${commitSummaryHTML(r,v)}</li>`),...files.map(v=>`<li>${esc(v)}</li>`)].join('');
 return `<tr data-row-repository="${esc(r.repository)}"${highlighted===r.repository?' class="selected-row"':''}><td><div class="owner">${esc(owner)}</div><div class="repo">${repositoryLinkHTML(r)}</div>${hostBadgeHTML(r)}${r.description?`<div class="description">${esc(r.description)}</div>`:''}<div class="meta">${esc(branch)}<br>${esc(mode)}<br>${esc(scheduleText(r))}</div><div class="local-count">${esc(localText(r))}</div>${inv.skipped?.length?`<div class="note">${inv.skipped.length} unrecognized folder${inv.skipped.length===1?'':'s'} preserved</div>`:''}${!r.checkout_exists?'<div class="note">Checkout not present</div>':''}${management?`<div class="row-actions"><button type="button" data-manage="${esc(r.repository)}">Manage sync</button></div>`:''}</td>
 <td><span class="badge ${labels[status]?status:'unknown'}">${esc(labels[status]||status)}</span>${latest}</td>
 <td>${sizeHTML(r)}</td>
-<td><div class="time">${esc(ago(r.finished_at))}</div><span class="exact">${esc(exact(r.finished_at))}</span>${r.status==='failed'||r.status==='interrupted'?`<div class="note">Last successful: ${esc(exact(r.last_success_at))}</div>`:''}${r.imported?'<div class="note">Imported from sync.log</div>':''}</td>
-<td><div class="first-sync" data-first-sync="${esc(r.repository)}"${r.first_sync?'':' hidden'}>${firstSyncHTML(r.first_sync)}</div>${c?`<div class="change-time">${esc(exact(c.at))} · ${esc(ago(c.at))}</div>`:''}<div class="change-title">${esc(summary)}</div>
+<td><div class="time">${esc(ago(r.finished_at))}</div><span class="exact">${esc(exact(r.finished_at))}</span>${!r.address_pending&&(r.status==='failed'||r.status==='interrupted')?`<div class="note">Last successful: ${esc(exact(r.last_success_at))}</div>`:''}${r.imported?'<div class="note">Imported from sync.log</div>':''}</td>
+<td><div class="first-sync" data-first-sync="${esc(r.repository)}"${visibleProgress(r)?'':' hidden'}>${firstSyncHTML(visibleProgress(r))}</div>${c?`<div class="change-time">${esc(exact(c.at))} · ${esc(ago(c.at))}</div>`:''}<div class="change-title">${esc(summary)}</div>
 ${source?.commits?.length?`<div class="note">${commitSummaryHTML(r,source.commits[0])}</div>`:''}${c?.partial?'<div class="note">Partial changes from a run that later failed.</div>':''}${c?.imported?'<div class="note">Historical log summary; detailed commit tracking starts with the next change.</div>':''}
-<details data-repo="${esc(r.repository)}"${ui.open?.includes(r.repository)?' open':''}><summary>Details &amp; folders</summary>${source?.diffstat?`<div>${esc(source.diffstat)}</div>`:''}${source?.before?`<div class="note">${commitLink(r,source.before)} → ${commitLink(r,source.after)}</div>`:''}${details?`<ul>${details}</ul>`:''}${commits.length===5?'<div class="note">Showing the latest five commit subjects.</div>':''}<div class="note">Release selection: ${esc(releaseSelectionText(cfg,r.release_types))}</div><div class="note">Asset patterns: ${esc((cfg.asset_patterns||[]).join(', '))}</div>${inv.error?`<div class="problem">${esc(inv.error)}</div>`:''}${skippedHTML(inv)}<div class="detail-links">${folderLink(r,'source','Source folder')}${!cfg.source_only||inv.count||inv.skipped?.length?folderLink(r,'releases','Release folder'):''}</div></details>${notes.map(n=>`<div class="problem">${esc(n)}</div>`).join('')}</td></tr>`}).join('');
+<details data-repo="${esc(r.repository)}"${ui.open?.includes(r.repository)?' open':''}><summary>Details &amp; folders</summary>${source?.diffstat?`<div>${esc(source.diffstat)}</div>`:''}${source?.before?`<div class="note">${commitLink(r,source.before)} → ${commitLink(r,source.after)}</div>`:''}${details?`<ul>${details}</ul>`:''}${commits.length===5?'<div class="note">Showing the latest five commit subjects.</div>':''}<div class="note">Release selection: ${esc(releaseSelectionText(cfg,r.release_types))}</div><div class="note">Asset patterns: ${esc((cfg.asset_patterns||[]).join(', '))}</div>${inv.error?`<div class="problem">${esc(inv.error)}</div>`:''}${skippedHTML(inv)}<div class="detail-links">${folderLink(r,'source','Source folder')}${!cfg.source_only||inv.count||inv.skipped?.length?folderLink(r,'releases','Release folder'):''}</div></details>${notes.map(n=>`<div class="problem">${esc(n)}</div>`).join('')}${redirectReported(r)&&r.suggested_url?`<div class="meta">Suggested address<br><strong>${esc(r.suggested_url)}</strong></div>`:''}${management&&redirectReported(r)?`<button type="button" class="redirect-action primary" data-redirect="${esc(r.repository)}">Check for redirect</button>`:''}</td></tr>`}).join('');
 document.querySelectorAll('details[data-repo]').forEach(d=>d.addEventListener('toggle',()=>{ui.open=[...document.querySelectorAll('details[data-repo][open]')].map(x=>x.dataset.repo);saveUI()}));
 $('generated').textContent=`Page updated ${exact(data.generated_at)} · ${Intl.DateTimeFormat().resolvedOptions().timeZone}`;
 }
@@ -561,7 +624,102 @@ $('manage-copy-task').addEventListener('click',copyTaskDetails);
 function setBusy(value){busy=value;document.querySelectorAll('#manage-dialog button,#manage-dialog input,#manage-dialog select,#manage-dialog textarea').forEach(el=>{if(value){el.dataset.wasDisabled=el.disabled?'true':'false';el.disabled=true;if(el.dataset.busyLabel){el.dataset.idleLabel=el.textContent;el.textContent=el.dataset.busyLabel}}else{if('wasDisabled' in el.dataset){el.disabled=el.dataset.wasDisabled==='true';delete el.dataset.wasDisabled}if('idleLabel' in el.dataset){el.textContent=el.dataset.idleLabel;delete el.dataset.idleLabel}}});$('manage-dialog').setAttribute('aria-busy',String(value))}
 async function request(action,repository,fields={}){const response=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json','X-Dashboard-Token':management.token},body:JSON.stringify({action,repository,...fields})});let result;try{result=await response.json()}catch{throw new Error('The dashboard returned an invalid response. Refresh and try again.')}if(!response.ok||result.error){const error=new Error(result.error||`Request failed (${response.status}).`);error.code=result.code;if(result.code==='task_action_conflict')error.taskDiagnostics=result.task_diagnostics;throw error}return result}
 function recordAddedSync(result){if(!result.repository||!result.job)return;let row=data.rows.find(item=>item.repository===result.repository);if(!row){row={repository:result.repository,...repositoryInfo({repository:result.repository}),config:result.job,status:'unknown',inventory:{count:null,releases:[],skipped:[]},size:{pending:true},description:''};data.rows.push(row)}row.first_sync=newestProgress(row.first_sync,result.first_sync)}
-async function runAction(action,fields={},success){if(busy)return;modalError('');if(action!=='assets-cleanup-preview')clearAssetCleanupPreview();if(action!=='refresh-preview')clearReleaseRefreshPreview();if(action!=='delete-preview')clearDeleteSyncPreview();setBusy(true);dataVersion++;try{const result=await request(action,selected,fields);if(result.data){dataVersion++;acceptSnapshot(result.data)}if(action==='add')recordAddedSync(result);if(result.data||action==='add')draw();if(success)success(result)}catch(error){modalError(error)}finally{setBusy(false);updateAssetCleanupAvailability();updateReleaseRefreshAvailability();pollProgress()}}
+async function runAction(action,fields={},success){if(busy)return;modalError('');if(action!=='address-approve')clearAddressReview();if(action!=='assets-cleanup-preview')clearAssetCleanupPreview();if(action!=='refresh-preview')clearReleaseRefreshPreview();if(action!=='delete-preview')clearDeleteSyncPreview();setBusy(true);dataVersion++;try{const result=await request(action,selected,fields);if(result.data){dataVersion++;acceptSnapshot(result.data)}if(action==='add')recordAddedSync(result);if(result.data||action==='add')draw();if(success)success(result)}catch(error){if(action==='address-approve')clearAddressReview();modalError(error)}finally{setBusy(false);updateAssetCleanupAvailability();updateReleaseRefreshAvailability();pollProgress()}}
+// A saved sync keeps its original local key. Only its validated remote changes.
+function visibleProgress(row){
+  const progress=row?.first_sync;
+  if(!progress||activeFirst(progress))return progress;
+  const finished=Date.parse(progress.finished_at||progress.updated_at||progress.queued_at||'')||0;
+  return row.address_pending||finished<Date.parse(row.address_changed_at||'')?null:progress;
+}
+function redirectReported(row){
+  return !row.address_pending&&Boolean(row.suggested_url||/repository API redirected to a different host/i.test(row.error||''));
+}
+let addressReview=null;
+function clearAddressReview(){
+  addressReview=null;
+  const review=$('address-review');
+  review.hidden=true;review.innerHTML='';$('address-controls').hidden=false;
+}
+function closeAddressEditor(){
+  clearAddressReview();
+  $('address-editor').hidden=true;$('address-editor').open=false;
+  $('address-input').value='';$('address-checking').hidden=true;
+}
+function openAddressEditor(row,checkRedirect){
+  closeAddressEditor();
+  $('address-current').textContent=repositoryInfo(row).web_url;
+  const redirected=redirectReported(row);
+  $('address-hint').textContent=redirected
+    ?'The current host redirected this sync.'+(row.suggested_url?' Suggested address: '+row.suggested_url:'')+' Check the redirect to review the destination, or enter the new URL below.'
+    :'Check whether the repository has moved, or enter its new address. You’ll review the destination before anything changes.';
+  $('address-detect').classList.toggle('primary',redirected);
+  $('address-editor').hidden=false;$('address-editor').open=checkRedirect||redirected;
+}
+function addressReviewHTML(result,row){
+  const branch=result.default_branch?`Default branch <bdi>${esc(result.default_branch)}</bdi>`:'';
+  const local=result.local_branch?`Local branch <bdi>${esc(result.local_branch)}</bdi>`:'';
+  return `<h3>${result.automatic?'Recommended address from redirect':'Review the new address'}</h3>
+    <p>Current repository<code>${esc(result.old_url)}</code></p>
+    <p>Proposed repository<code class="address-target">${esc(result.new_url)}</code></p>
+    ${result.description?`<p><bdi>${esc(result.description)}</bdi></p>`:''}
+    <p>${[branch,local].filter(Boolean).join(' · ')}</p>
+    ${result.branch_warning?`<div class="problem">${esc(result.branch_warning)}</div>`:''}
+    <p class="address-trust"><strong>Only approve this address if you trust the new repository.</strong>
+    Verify the host, owner and project name. A redirect alone cannot prove that the same people control both repositories.</p>
+    <p>${result.has_checkout?'Approval updates the Git remote and the saved sync address.':'Approval updates the saved sync address.'} Your schedule, saved settings, folders, Git history and downloads stay in place.</p>
+    <p>${archived(row)?'This sync stays archived. Once resumed,':'Starting with the next sync,'} the new repository can update your checkout and normal release cleanup can remove older downloads.</p>
+    <details><summary>Local folders kept on this PC</summary>
+    <p>Source<code>${esc(result.source_folder)}</code>Releases<code>${esc(result.release_folder)}</code></p></details>
+    ${Number.isFinite(result.expires_in)?`<p>This review expires in ${Math.ceil(result.expires_in/60)} minutes.</p>`:''}
+    <div class="modal-buttons" style="margin-top:14px"><button type="button" id="address-approve" class="primary" data-busy-label="Updating address…">Approve address change</button><button type="button" id="address-cancel">Cancel</button></div>`;
+}
+function showAddressReview(result,repository,input,automatic){
+  const row=data.rows.find(item=>item.repository===repository);
+  if(selected!==repository||!row||!$('address-editor').open||$('address-input').value!==input)return;
+  const newHost=result.new_host;
+  const prefix='https://'+newHost+'/';
+  const destination=typeof result.new_url==='string'&&result.new_url.startsWith(prefix)
+    ?repositoryInfo({repository:(newHost==='github.com'?'':newHost+'/')+result.new_url.slice(prefix.length)}):null;
+  if(result.repository!==repository||!result.token||typeof result.token!=='string'||result.automatic!==automatic||
+      typeof result.has_checkout!=='boolean'||!result.source_folder||!result.release_folder||
+      !result.old_url||result.old_url!==repositoryInfo(row).web_url||
+      !destination?.web_url||result.new_url!==destination.web_url||result.new_url===result.old_url){
+    modalError('This address review is incomplete or out of date. Check the destination again.');return;
+  }
+  addressReview={repository,input,token:result.token,oldURL:result.old_url,newURL:result.new_url};
+  $('address-controls').hidden=true;
+  const review=$('address-review');review.innerHTML=addressReviewHTML(result,row);review.hidden=false;
+  $('address-approve').addEventListener('click',approveAddress);
+  $('address-cancel').addEventListener('click',()=>{if(!busy){clearAddressReview();$('address-detect').focus()}});
+  review.scrollIntoView({block:'nearest'});
+}
+async function previewAddress(automatic){
+  if(!selected||busy)return;
+  clearAddressReview();
+  const repository=selected,input=$('address-input').value,address=automatic?'':input.trim();
+  if(!automatic&&(!address||!$('address-input').reportValidity()))return;
+  const checking=$('address-checking');
+  checking.textContent=automatic?'Checking the redirect and destination…':'Checking the destination…';checking.hidden=false;
+  try{
+    await runAction('address-preview',{address},result=>showAddressReview(result,repository,input,automatic));
+  }finally{checking.hidden=true}
+}
+function approveAddress(){
+  if(!addressReview||busy)return;
+  const approved=addressReview,row=data.rows.find(item=>item.repository===selected);
+  if(!row||!$('address-editor').open||selected!==approved.repository||$('address-input').value!==approved.input||repositoryInfo(row).web_url!==approved.oldURL){
+    clearAddressReview();modalError('The sync address changed. Review it again.');return;
+  }
+  return runAction('address-approve',{token:approved.token},result=>{
+    closeManager();notice(result.message||`Sync address updated to ${approved.newURL}.`,false,result.warning);
+    if(!result.data)Promise.resolve().then(refresh);
+  });
+}
+$('address-input').addEventListener('input',clearAddressReview);
+$('address-form').addEventListener('submit',event=>{event.preventDefault();previewAddress(false)});
+$('address-detect').addEventListener('click',()=>previewAddress(true));
+$('address-editor').addEventListener('toggle',()=>{if(!$('address-editor').open)clearAddressReview()});
 function savedAssetPatterns(){return data.rows.find(row=>row.repository===selected)?.config?.asset_patterns||[]}
 function patternSignature(patterns){return JSON.stringify([...new Set((patterns||[]).map(value=>String(value).trim().toLowerCase()))].sort())}
 function assetPatternsDirty(){return !$('edit-patterns')||patternSignature(rawPatterns('edit'))!==patternSignature(savedAssetPatterns())}
@@ -583,7 +741,7 @@ function previewReleaseRefresh(){if(busy)return;clearReleaseRefreshPreview();upd
 function applyReleaseRefresh(){if(busy||!releaseRefreshPreview)return;const approved=releaseRefreshPreview,reason=releaseRefreshUnavailable();if(reason||approved.repository!==selected||approved.signature!==releaseRefreshSignature()){clearReleaseRefreshPreview();modalError(reason||'The saved selection changed. Preview Refresh releases again before deleting files.');return}if(typeof approved.token!=='string'||!(approved.selected||[]).length)return;runAction('refresh',{token:approved.token},result=>{const row=data.rows.find(item=>item.repository===approved.repository);if(row&&result.first_sync)row.first_sync=newestProgress(row.first_sync,result.first_sync);draw();closeManager();notice(result.message||'Refresh releases started. Follow its progress on the dashboard.',false,result.warning)})}
 function clearDeleteSyncPreview(){deleteSyncPreview=null;const element=$('delete-sync-preview');if(element){element.hidden=true;element.innerHTML=''}}
 function closeDeleteSync(){clearDeleteSyncPreview();deleteSyncRepository=null;const panel=$('delete-sync-panel');if(panel){panel.hidden=true;panel.innerHTML=''}}
-function openDeleteSync(){if(busy||!selected)return;const row=data.rows.find(item=>item.repository===selected);if(!row)return;clearDeleteSyncPreview();clearAssetCleanupPreview();clearReleaseRefreshPreview();deleteSyncRepository=selected;const panel=$('delete-sync-panel');panel.innerHTML=`<h3>Delete ${esc(selected)}?</h3><p>This removes the saved sync and its scheduled task. Use Archive instead to keep an entry on the dashboard.</p><label class="check-field"><input id="delete-local-files" type="checkbox"><span>Also delete local files</span></label><p>Optional file deletion removes the entire source checkout and Git history, plus the entire release folder. This includes local edits, manually added files, and unrecognized release folders.</p><div class="modal-buttons"><button type="button" id="preview-delete-sync" data-busy-label="Preparing deletion preview…">Preview deletion</button><button type="button" id="cancel-delete-sync">Cancel</button></div><div id="delete-sync-preview" hidden></div>`;panel.hidden=false;$('delete-local-files').checked=false;$('delete-local-files').addEventListener('input',clearDeleteSyncPreview);$('preview-delete-sync').addEventListener('click',previewDeleteSync);$('cancel-delete-sync').addEventListener('click',()=>{if(!busy)closeDeleteSync()});panel.scrollIntoView({block:'nearest'})}
+function openDeleteSync(){if(busy||!selected)return;const row=data.rows.find(item=>item.repository===selected);if(!row)return;clearDeleteSyncPreview();clearAssetCleanupPreview();clearReleaseRefreshPreview();deleteSyncRepository=selected;const panel=$('delete-sync-panel');panel.innerHTML=`<h3>Delete ${esc(row.remote_repository||selected)}?</h3><p>This removes the saved sync and its scheduled task. Use Archive instead to keep an entry on the dashboard.</p><label class="check-field"><input id="delete-local-files" type="checkbox"><span>Also delete local files</span></label><p>Optional file deletion removes the entire source checkout and Git history, plus the entire release folder. This includes local edits, manually added files, and unrecognized release folders.</p><div class="modal-buttons"><button type="button" id="preview-delete-sync" data-busy-label="Preparing deletion preview…">Preview deletion</button><button type="button" id="cancel-delete-sync">Cancel</button></div><div id="delete-sync-preview" hidden></div>`;panel.hidden=false;$('delete-local-files').checked=false;$('delete-local-files').addEventListener('input',clearDeleteSyncPreview);$('preview-delete-sync').addEventListener('click',previewDeleteSync);$('cancel-delete-sync').addEventListener('click',()=>{if(!busy)closeDeleteSync()});panel.scrollIntoView({block:'nearest'})}
 function deleteSyncPreviewHTML(result){const deleting=result.delete_files,paths=result.paths||[];return `<h3>${deleting?'Delete sync and all local files?':'Delete sync, keeping local files?'}</h3><p>The dashboard entry and scheduled task will be removed.</p>${deleting?`<p><strong>${esc(result.file_count)} files · ${esc(formatBytes(result.bytes))} (${esc(Number(result.bytes).toLocaleString())} bytes)</strong>${Number.isFinite(result.directory_count)?` · ${esc(result.directory_count)} folders`:''}</p><p class="problem">Permanent deletion: all contents of the following folders will be deleted, including the source checkout, Git history, local edits, downloaded releases, unrecognized folders, and manually added files. This cannot be undone.</p>`:'<p><strong>Local files will be kept.</strong> The source checkout, Git history, releases, and manually added files stay on this PC.</p>'}<ul class="release-list">${paths.map(path=>`<li><strong>${path.kind==='source'?'Source checkout and Git history':'Entire release folder'}</strong><div class="release-folder">${esc(path.path)}</div><p>${deleting?(path.exists?`Present · ${esc(path.file_count)} files · ${esc(formatBytes(path.bytes))}`:'Not present · nothing to delete'):'Kept · contents were not scanned'}</p></li>`).join('')}</ul>${result.warning?`<p class="problem">${esc(result.warning)}</p>`:''}<p>${deleting?'If deletion fails partway, completed deletions remain permanent and the sync stays archived with a report of remaining paths.':'Choose Cancel if you want to keep the sync configured.'}</p><div class="modal-buttons"><button type="button" id="confirm-delete-sync" class="danger" data-busy-label="Deleting sync…">${deleting?'Delete sync and files':'Delete sync (keep files)'}</button><button type="button" id="cancel-delete-preview">Cancel</button></div>`}
 function showDeleteSyncPreview(result,repository,deleteFiles){if(selected!==repository||deleteSyncRepository!==repository)return;if(Boolean($('delete-local-files').checked)!==deleteFiles||result.delete_files!==deleteFiles){clearDeleteSyncPreview();modalError('The file-deletion choice changed. Preview deletion again.');return}const paths=result.paths||[];if(typeof result.token!=='string'||paths.length!==2||!paths.some(path=>path.kind==='source')||!paths.some(path=>path.kind==='releases')||paths.some(path=>typeof path.path!=='string'||!path.path)||(deleteFiles&&(!Number.isFinite(result.bytes)||result.bytes<0||!Number.isInteger(result.file_count)||result.file_count<0||paths.some(path=>typeof path.exists!=='boolean'||!Number.isFinite(path.bytes)||path.bytes<0||!Number.isInteger(path.file_count)||path.file_count<0)))){clearDeleteSyncPreview();modalError('The dashboard returned an incomplete deletion preview. Nothing was deleted; preview again.');return}deleteSyncPreview={...result,repository,row:data.rows.find(item=>item.repository===repository)};const element=$('delete-sync-preview');element.innerHTML=deleteSyncPreviewHTML(result);element.hidden=false;$('confirm-delete-sync').addEventListener('click',applyDeleteSync);$('cancel-delete-preview').addEventListener('click',closeDeleteSync);element.scrollIntoView({block:'nearest'})}
 function previewDeleteSync(){if(busy||!selected||deleteSyncRepository!==selected)return;clearDeleteSyncPreview();const repository=selected,deleteFiles=Boolean($('delete-local-files').checked);runAction('delete-preview',{delete_files:deleteFiles},result=>showDeleteSyncPreview(result,repository,deleteFiles))}
@@ -599,7 +757,7 @@ function patternMatchers(patterns){const invalid=[],matchers=[];patterns.forEach
 function syncPreviewPatterns(){if(!assetPreview)return;const values=rawPatterns('asset'),parent=$(`${assetPreview.prefix}-patterns`);if(parent){parent.innerHTML=values.map(patternRowHTML).join('');updatePatternControls(assetPreview.prefix);if(assetPreview.prefix==='new')clearAddSyncReview();if(assetPreview.prefix==='edit'){$('patterns-status').hidden=true;$('patterns-warning').hidden=true;clearAssetCleanupPreview();updateAssetCleanupAvailability();clearReleaseRefreshPreview();updateReleaseRefreshAvailability()}}renderAssetMatches()}
 function renderAssetMatches(){if(!assetPreview)return;const {invalid,matchers}=patternMatchers(rawPatterns('asset'));$('asset-pattern-warning').hidden=!invalid.length;$('asset-pattern-warning').textContent=invalid.length?`Pattern ${invalid.join(', ')} ${invalid.length===1?'is':'are'} blank or invalid. Only valid patterns are highlighted; fix these before saving.`:'';const payload=assetPreview.payload;if(!payload){$('asset-summary').hidden=true;$('asset-results').innerHTML='';return}const releases=payload.releases||[];let assetCount=0,matchedCount=0,knownBytes=0;const html=releases.map(release=>{const assets=release.assets||[];const items=assets.map(asset=>{assetCount++;const matches=matchers.some(pattern=>pattern.test(asset.name||''));if(matches){matchedCount++;if(Number.isFinite(asset.size))knownBytes+=asset.size}return `<div class="asset-item${matches?' match':''}"><div class="asset-name">${esc(asset.name)}</div><div class="asset-mark">${matches?'Matches a pattern':'Not matched'}</div><div class="asset-size">${Number.isFinite(asset.size)?esc(formatBytes(asset.size)):'Size unavailable'}</div></div>`}).join('');const archive=release.source_archive;return `<section class="asset-release"><div class="asset-release-head"><h3>${esc(release.tag)} · ${esc(release.type_label||(release.prerelease?'prerelease':'stable'))}</h3>${release.name&&release.name!==release.tag?`<p>${esc(release.name)}</p>`:''}<p>${esc(exact(release.published_at))} · ${assets.length.toLocaleString()} release assets</p></div>${items}${archive?`<div class="asset-item source-archive"><div class="asset-name">${esc(archive.name)}</div><div class="asset-mark">Always included · source ZIP</div><div class="asset-size">Size available when downloaded</div></div>`:''}${!assets.length?'<div class="asset-item">No uploaded release assets.</div>':''}</section>`}).join('');$('asset-summary').hidden=false;if(payload.source_only){$('asset-summary').textContent=payload.message||'Source-only sync: no release assets or source ZIPs will be downloaded.'}else if(!releases.length){$('asset-summary').textContent=payload.message||'No published releases were found for this repository.'}else{$('asset-summary').textContent=`${matchedCount.toLocaleString()} of ${assetCount.toLocaleString()} assets match across ${releases.length.toLocaleString()} releases · ${formatBytes(knownBytes)} in matching assets, plus each release’s source ZIP.`}$('asset-results').innerHTML=html}
 async function fetchAssetPreview(){if(!assetPreview)return;const context=assetPreview,requestId=++assetRequestId;context.payload=null;$('asset-loading').hidden=false;$('asset-error').hidden=true;$('asset-retry').hidden=true;renderAssetMatches();try{const response=await fetch('/api/asset-preview',{method:'POST',headers:{'Content-Type':'application/json','X-Dashboard-Token':management.token},body:JSON.stringify(context.params)});let payload;try{payload=await response.json()}catch{throw new Error('The asset preview returned an invalid response. Try again.')}if(!response.ok||payload.error)throw new Error(payload.error||`Preview failed (${response.status}).`);if(assetPreview!==context||requestId!==assetRequestId)return;context.payload=payload;renderAssetMatches()}catch(error){if(assetPreview!==context||requestId!==assetRequestId)return;$('asset-error').textContent=error.message;$('asset-error').hidden=false;$('asset-retry').hidden=false}finally{if(assetPreview===context&&requestId===assetRequestId)$('asset-loading').hidden=true}}
-function openAssetPreview(prefix){if(busy||!management)return;const row=data.rows.find(item=>item.repository===selected),isNew=prefix==='new',repository=isNew?$('new-repository').value.trim():selected;if(!repository){$('new-repository').reportValidity();return}const settings=readReleaseSettings(prefix,true);if(!settings)return;const params={repository,...settings,source_only:isNew?$('new-source-only').checked:Boolean(row?.config?.source_only)};assetPreview={prefix,params,payload:null};$('asset-title').textContent=repository;$('asset-context').textContent=`${params.source_only?'Source-only sync':releaseSelectionText(params,policyEditors[prefix]?.catalog)}${row&&archived(row)?' · Archived: preview shows what will download when resumed.':''}`;$('asset-editor').innerHTML=patternEditorHTML('asset',rawPatterns(prefix));bindPatternEditor('asset',syncPreviewPatterns);$('asset-error').hidden=true;$('asset-retry').hidden=true;$('asset-results').innerHTML='';$('asset-dialog').showModal();fetchAssetPreview()}
+function openAssetPreview(prefix){if(busy||!management)return;const row=data.rows.find(item=>item.repository===selected),isNew=prefix==='new',repository=isNew?$('new-repository').value.trim():selected;if(!repository){$('new-repository').reportValidity();return}const settings=readReleaseSettings(prefix,true);if(!settings)return;const params={repository,...settings,source_only:isNew?$('new-source-only').checked:Boolean(row?.config?.source_only)};assetPreview={prefix,params,payload:null};$('asset-title').textContent=row?.remote_repository||repository;$('asset-context').textContent=`${params.source_only?'Source-only sync':releaseSelectionText(params,policyEditors[prefix]?.catalog)}${row&&archived(row)?' · Archived: preview shows what will download when resumed.':''}`;$('asset-editor').innerHTML=patternEditorHTML('asset',rawPatterns(prefix));bindPatternEditor('asset',syncPreviewPatterns);$('asset-error').hidden=true;$('asset-retry').hidden=true;$('asset-results').innerHTML='';$('asset-dialog').showModal();fetchAssetPreview()}
 function closeAssetPreview(){if(assetPreview)syncPreviewPatterns();assetPreview=null;assetRequestId++;$('asset-dialog').close()}
 $('asset-close').addEventListener('click',closeAssetPreview);$('asset-return').addEventListener('click',closeAssetPreview);$('asset-retry').addEventListener('click',fetchAssetPreview);$('asset-dialog').addEventListener('cancel',event=>{event.preventDefault();closeAssetPreview()});
 function readPatterns(prefix){const inputs=[...$(`${prefix}-patterns`).querySelectorAll('[data-asset-pattern]')];if(!inputs.length){modalError('Add at least one asset pattern.');return null}for(const input of inputs){const valid=/^[A-Za-z0-9.*?_-]+$/.test(input.value.trim());input.setCustomValidity(valid?'':'Enter an asset pattern using letters, numbers, dots, hyphens, underscores, * or ?.');if(!valid){input.reportValidity();return null}}return inputs.map(input=>input.value.trim())}
@@ -615,7 +773,7 @@ function openAddSync(){if(busy||!management)return;clearAssetCleanupPreview();cl
 function saveManagerSettings(resume=false){if(busy||!$('settings-form').reportValidity())return;const selection=readReleaseSettings('edit',true);if(!selection)return;if(selection.release_policy===null)delete selection.release_policy;const fields={every_minutes:Number($('every-minutes').value),...selection,start_time:$('start-time').value};runAction(resume?'resume':'settings',fields,result=>{closeManager();notice(result.message||(resume?'Sync resumed.':'Sync settings saved.'))})}
 function renderManager(r){
 preview=null;clearAssetCleanupPreview();clearReleaseRefreshPreview();closeDeleteSync();modalError('');const cfg=r.config||{}, inv=inventoryOf(r), schedule=scheduleOf(r), isArchived=archived(r);
-$('manage-brand').textContent='MANAGE SYNC';$('manage-title').textContent=r.repository;$('manage-state').textContent=`${isArchived?'Archived · scheduled task removed':'Active sync'} · ${localText(r)}`;
+$('manage-brand').textContent='MANAGE SYNC';$('manage-title').textContent=r.remote_repository||r.repository;$('manage-state').textContent=`${isArchived?'Archived · scheduled task removed':'Active sync'} · ${localText(r)}`;
 $('manage-content').innerHTML=`<section class="modal-section"><h3>${isArchived?'Archived sync settings':'Sync schedule & release selection'}</h3><p>${isArchived?'Save settings without resuming this archived sync. Use Resume sync explicitly to recreate its schedule. Existing files and saved history remain available.':'Change how often this repository syncs and how many recent releases it checks.'}</p><form id="settings-form"><div class="form-grid"><label class="field">Every (minutes)<input id="every-minutes" type="number" min="5" max="1440" step="1" required value="${esc(schedule.every_minutes??'')}" placeholder="5–1440"><small>5–1440 minutes</small></label><label class="field">Start time (optional)<input id="start-time" type="time" value="${esc(schedule.start_time||'')}"><small>PC local time · HH:MM</small></label></div>${policyEditorHTML('edit',cfg,r.release_types||[])}${r.catalog_error?`<p class="problem">${esc(r.catalog_error)}</p>`:''}${!schedule.every_minutes?`<p>Current interval is unavailable. Enter an interval to ${isArchived?'resume syncing':'save a new schedule'}.</p>`:''}${schedule.error?`<p>${esc(schedule.error)}</p>`:''}<p>A start time anchors the repeated schedule. Leave it blank to start the new schedule shortly.</p>${cfg.source_only?'<p>This sync is set to source only. The release selection is saved for future release syncing; cleanup below remains available for existing releases.</p>':'<p>Saving changes future syncs without deleting files now. After a successful sync, automatic retention can remove recognized releases outside the selection. Use Refresh releases below to clear and download again immediately.</p>'}<div class="modal-buttons"><button class="primary" type="submit">Save settings</button>${isArchived?'<button type="button" id="resume-sync">Resume sync</button>':''}</div></form></section>
 <section class="modal-section"><h3>Asset patterns</h3><p>Choose which release assets future syncs download. Saving patterns keeps already downloaded files${isArchived?' and leaves this sync archived':''}.</p>${cfg.source_only?'<p>This sync is set to source only. These patterns are saved but ignored while release downloads are disabled.</p>':''}<form id="patterns-form">${patternEditorHTML('edit',cfg.asset_patterns)}<button type="submit" class="primary" data-busy-label="Saving patterns…">Save asset patterns</button><div id="patterns-status" class="inline-status" role="status" hidden></div><div id="patterns-warning" class="problem" role="status" hidden></div></form></section>
 <section class="modal-section"><h3>Refresh releases</h3><p>Delete all recognized local release folders, then download the saved release selection again using the saved asset patterns. This includes their assets, source ZIPs, and release metadata. The source checkout and Git history are not deleted; the subsequent sync can update them.</p><p id="release-refresh-note" class="modal-info" hidden></p><button type="button" id="release-refresh-preview-button" data-busy-label="Checking releases…">Preview Refresh releases</button><div id="release-refresh-preview" class="cleanup-preview" hidden></div></section>
@@ -628,14 +786,14 @@ $('assets-cleanup-preview-button').addEventListener('click',previewAssetCleanup)
 $('release-refresh-preview-button').addEventListener('click',previewReleaseRefresh);updateReleaseRefreshAvailability();
 $('cleanup-form')?.addEventListener('submit',event=>{event.preventDefault();runAction('cleanup-preview',{count:Number($('cleanup-count').value)},result=>{preview=result;$('cleanup-preview').hidden=false;$('cleanup-preview').innerHTML=`<strong>Delete ${esc(result.count)} oldest release${result.count===1?'':'s'}?</strong><p>${esc(result.remaining)} recognized release${result.remaining===1?'':'s'} will remain locally. These complete release folders will be deleted:</p><ol class="release-list">${(result.releases||[]).map(v=>`<li><strong>${esc(v.tag)}</strong><div class="release-folder">${esc(v.folder)}${v.published_at?' · published '+esc(exact(v.published_at)):''}</div></li>`).join('')}</ol><div class="modal-buttons"><button type="button" id="confirm-cleanup" class="danger">Delete these ${esc(result.count)} releases</button><button type="button" id="cancel-cleanup">Cancel cleanup</button></div>`;$('confirm-cleanup').addEventListener('click',()=>{if(!preview)return;const approved=preview;runAction('cleanup',{count:approved.count,token:approved.token},result=>{const updated=data.rows.find(x=>x.repository===selected);if(updated)renderManager(updated);notice(result.message||`${approved.count} local releases removed.`)})});$('cancel-cleanup').addEventListener('click',()=>{preview=null;$('cleanup-preview').hidden=true});$('cleanup-preview').scrollIntoView({block:'nearest'})})});
 $('cleanup-count')?.addEventListener('input',()=>{preview=null;$('cleanup-preview').hidden=true});
-$('archive-sync')?.addEventListener('click',()=>{if(!busy&&confirm(`Archive ${r.repository}?\n\nIts scheduled task will be removed. The source checkout and all releases stay on this PC. This sync stays on the dashboard as Archived, with cleanup still available.`))runAction('archive',{},result=>{closeManager();notice(result.message||`${r.repository} archived. Files kept.`)})});
+$('archive-sync')?.addEventListener('click',()=>{if(!busy&&confirm(`Archive ${r.remote_repository||r.repository}?\n\nIts scheduled task will be removed. The source checkout and all releases stay on this PC. This sync stays on the dashboard as Archived, with cleanup still available.`))runAction('archive',{},result=>{closeManager();notice(result.message||`${r.remote_repository||r.repository} archived. Files kept.`)})});
 $('delete-sync').addEventListener('click',openDeleteSync);
 }
-function openManager(repository){if(busy)return;const row=data.rows.find(r=>r.repository===repository);if(!row)return;selected=repository;renderManager(row);$('manage-dialog').showModal()}
-function closeManager(){clearAssetCleanupPreview();clearReleaseRefreshPreview();clearAddSyncReview();closeDeleteSync();$('manage-dialog').close();selected=null;preview=null}
-$('manage-close').addEventListener('click',()=>{if(!busy)closeManager()});$('manage-dialog').addEventListener('cancel',event=>{if(busy)event.preventDefault();else{clearAssetCleanupPreview();clearReleaseRefreshPreview();clearAddSyncReview();closeDeleteSync();selected=null;preview=null}});
-$('manage-content').addEventListener('input',()=>{if(selected){clearAssetCleanupPreview();updateAssetCleanupAvailability();clearReleaseRefreshPreview();updateReleaseRefreshAvailability();clearDeleteSyncPreview()}else clearAddSyncReview()});
-$('rows').addEventListener('click',async event=>{const manage=event.target.closest('[data-manage]');if(manage){openManager(manage.dataset.manage);return}const folder=event.target.closest('[data-folder]');if(folder&&!folder.disabled){folder.disabled=true;try{await request('open-folder',folder.dataset.repository,{folder:folder.dataset.folder})}catch(error){notice(error.message,true)}finally{folder.disabled=false}}});
+function openManager(repository,checkRedirect=false){if(busy)return;const row=data.rows.find(r=>r.repository===repository);if(!row)return;selected=repository;renderManager(row);openAddressEditor(row,checkRedirect);$('manage-dialog').showModal();if(checkRedirect)previewAddress(true)}
+function closeManager(){closeAddressEditor();clearAssetCleanupPreview();clearReleaseRefreshPreview();clearAddSyncReview();closeDeleteSync();$('manage-dialog').close();selected=null;preview=null}
+$('manage-close').addEventListener('click',()=>{if(!busy)closeManager()});$('manage-dialog').addEventListener('cancel',event=>{if(busy)event.preventDefault();else{closeAddressEditor();clearAssetCleanupPreview();clearReleaseRefreshPreview();clearAddSyncReview();closeDeleteSync();selected=null;preview=null}});
+$('manage-content').addEventListener('input',()=>{if(selected){clearAddressReview();clearAssetCleanupPreview();updateAssetCleanupAvailability();clearReleaseRefreshPreview();updateReleaseRefreshAvailability();clearDeleteSyncPreview()}else clearAddSyncReview()});
+$('rows').addEventListener('click',async event=>{const redirect=event.target.closest('[data-redirect]');if(redirect){openManager(redirect.dataset.redirect,true);return}const manage=event.target.closest('[data-manage]');if(manage){openManager(manage.dataset.manage);return}const folder=event.target.closest('[data-folder]');if(folder&&!folder.disabled){folder.disabled=true;try{await request('open-folder',folder.dataset.repository,{folder:folder.dataset.folder})}catch(error){notice(error.message,true)}finally{folder.disabled=false}}});
 async function refresh(){if(!management){saveUI();location.reload();return}if(refreshing||busy)return;refreshing=true;const version=dataVersion;$('refresh').disabled=true;try{const response=await fetch('/api/status',{headers:{'X-Dashboard-Token':management.token},cache:'no-store'});const result=await response.json();if(!response.ok||result.error)throw new Error(result.error||'Unable to refresh dashboard.');if(version===dataVersion){acceptSnapshot(result);draw();$('refresh-label').textContent=data.rows.some(row=>activeFirst(row.first_sync))?'Sync progress every 2s':'Refreshes every 30s'}}catch(error){if(version===dataVersion){$('refresh-label').textContent='Refresh unavailable';notice(`Could not refresh: ${error.message}`,true)}}finally{refreshing=false;$('refresh').disabled=false}}
 async function pollProgress(){if(!management||busy||progressPolling||!data.rows.some(row=>activeFirst(row.first_sync)))return;progressPolling=true;const version=dataVersion;try{const response=await fetch('/api/progress',{headers:{'X-Dashboard-Token':management.token},cache:'no-store'});const result=await response.json();if(!response.ok||result.error)throw new Error(result.error||'Progress unavailable');if(version!==dataVersion)return;let finished=false;data.rows.forEach(row=>{if(!Object.prototype.hasOwnProperty.call(result.progress||{},row.repository))return;const previous=row.first_sync;row.first_sync=newestProgress(previous,result.progress[row.repository]);if(activeFirst(previous)&&row.first_sync&&!activeFirst(row.first_sync))finished=true});paintProgress();$('refresh-label').textContent=data.rows.some(row=>activeFirst(row.first_sync))?'Sync progress every 2s':'Refreshes every 30s';if(finished)refresh()}catch(error){if(version===dataVersion)$('refresh-label').textContent='Progress temporarily unavailable · retrying'}finally{progressPolling=false}}
 ['search','filter','sort'].forEach(id=>$(id).addEventListener('input',()=>{saveUI();draw()}));$('refresh').addEventListener('click',refresh);$('add-sync').addEventListener('click',openAddSync);

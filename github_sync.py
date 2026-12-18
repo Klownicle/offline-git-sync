@@ -20,7 +20,7 @@ import zipfile
 import github_dashboard as dashboard
 from github_progress import Tracker
 from github_https import urlopen
-from github_sources import parse_repository, is_repository_key, normalize_release
+from github_sources import parse_repository, is_repository_key, normalize_release, remote_for
 from github_releases import (classify_releases, default_release_policy, normalize_release_policy, resolve_include_prereleases,
                              resolve_release_limits, resolve_release_policy, select_releases)
 import github_forgejo as forgejo
@@ -117,6 +117,7 @@ def repository_release_page(repository, page):
     if reference.provider == "github":
         return release_page(reference.owner, reference.name, page)
     request = urllib.request.Request(reference.release_page_url(page), headers=reference.headers)
+    request._forgejo_reference = reference
     try:
         with forgejo.urlopen(request, timeout=30) as response:
             raw = response.read(8 * 1024 * 1024 + 1)
@@ -313,7 +314,8 @@ def clear_deleted(repository):
 def _configured_repository(repository, jobs=None):
     if jobs is None:
         jobs = load_config() if CONFIG.exists() else {}
-    matches = [key for key in jobs if key.casefold() == repository.casefold()]
+    matches = [key for key, job in jobs.items()
+               if repository.casefold() in {key.casefold(), remote_for(key, job).key.casefold()}]
     if len(matches) > 1:
         raise ValueError("Multiple configured syncs use the same Windows folder identity")
     return matches[0] if matches else repository
@@ -322,14 +324,14 @@ def _configured_repository(repository, jobs=None):
 def sync(repository, asset_patterns, last, branch=None, source_only=False, *, saved=False,
          include_prereleases=None, separate_release_limits=None, stable_last=None,
          prerelease_last=None, release_policy=None, before_releases=None, recreate=False):
-    reference = parse_repository(_configured_repository(parse_repository(repository).key))
-    repository = reference.key
+    requested = parse_repository(repository).key
+    repository = _configured_repository(requested)
     # Also prevents manual run-all from overlapping the same scheduled job.
     job_lock = BASE / ".sync-state" / (dashboard.key(repository) + ".run.lock")
     try:
         with dashboard.lock(job_lock, timeout=0):
             jobs = load_config() if CONFIG.exists() else {}
-            if _configured_repository(repository, jobs) != repository:
+            if _configured_repository(requested, jobs) != repository:
                 raise RuntimeError("Saved sync identity changed while starting; retry this sync")
             configured = jobs.get(repository)
             if configured is None and not recreate and is_deleted(repository):
@@ -363,16 +365,18 @@ def sync(repository, asset_patterns, last, branch=None, source_only=False, *, sa
                 raise RuntimeError("Source-only syncs cannot refresh release downloads")
             report = dashboard.Report(BASE, repository, {
                 "asset_patterns": asset_patterns, "last": last,
+                "address_changed_at": (configured or {}).get("address_changed_at"),
                 "branch": branch, "source_only": source_only,
                 "include_prereleases": include_prereleases, **limits,
                 **({"release_policy": policy} if policy is not None else {})}, emit)
             progress = Tracker(BASE, repository, emit)
             try:
                 report.start()
-                report.safe(lambda: dashboard.refresh_metadata(BASE, repository, reference.headers))
+                if not (configured or {}).get("remote_repository"):
+                    report.safe(lambda: dashboard.refresh_metadata(BASE, repository))
                 result = _sync(repository, asset_patterns, last, branch, source_only, report, progress,
                                include_prereleases=include_prereleases, before_releases=before_releases,
-                               release_policy=policy, **limits)
+                               release_policy=policy, address_job=configured, **limits)
             except Exception as error:
                 progress.finish(error)
                 report.finish(error)
@@ -419,18 +423,29 @@ def _is_transient_fetch_error(message):
 
 def _sync(repository, asset_patterns, last, branch=None, source_only=False, report=None, progress=None,
           *, include_prereleases=True, separate_release_limits=False, stable_last=None,
-          prerelease_last=None, release_policy=None, before_releases=None):
-    reference = parse_repository(repository)
-    repository = reference.key
+          prerelease_last=None, release_policy=None, before_releases=None, address_job=None):
+    local = parse_repository(repository)
+    repository = local.key
+    reference = remote_for(repository, address_job)
+    migrated = bool(address_job and address_job.get("remote_repository"))
     releases_disabled = False
-    if reference.provider != "github":
+    if migrated:
+        # Do not silently adopt a new project if an approved address is reused.
+        metadata = forgejo.verify_destination(reference)
+        if metadata["id"] != address_job["remote_id"]:
+            raise ValueError("The approved address now identifies a different repository. "
+                             "Check its new address in Manage sync.")
+        if report:
+            report.safe(lambda: dashboard.cache_remote_description(BASE, repository, reference, metadata))
+    elif reference.provider != "github":
         metadata = forgejo.detect_repository(reference)
+    if reference.provider != "github":
         releases_disabled = metadata.get("has_releases") is False
         if releases_disabled and before_releases is not None:
             raise RuntimeError(f"Releases are disabled for {repository} on {reference.host}; "
                                "existing release downloads were not changed.")
-    source = reference.source_path(BASE)
-    releases_root = reference.releases_path(BASE)
+    source = local.source_path(BASE)
+    releases_root = local.releases_path(BASE)
     download_options = ({"headers": reference.headers,
                          "opener": lambda request, *, timeout: forgejo.urlopen(
                              request, timeout=timeout, allow_cross_host_redirects=True)}
@@ -444,7 +459,7 @@ def _sync(repository, asset_patterns, last, branch=None, source_only=False, repo
         command = [str(git), "-c", "http.sslBackend=openssl",
                    "-c", f"safe.directory={source}",
                    "-c", f"core.hooksPath={os.devnull}"]
-        if reference.provider != "github":
+        if migrated or reference.provider != "github":
             command += ["-c", "http.followRedirects=false", "-c", "protocol.allow=never",
                         "-c", "protocol.https.allow=always"]
         if not lfs_filters:
@@ -477,10 +492,10 @@ def _sync(repository, asset_patterns, last, branch=None, source_only=False, repo
         run_git("clone", *clone_options, reference.clone_url, str(source))
     elif not (source / ".git").is_dir():
         raise RuntimeError(f"{source} exists but is not a Git checkout")
-    elif reference.provider != "github":
+    elif migrated or reference.provider != "github":
         origin = run_git("-C", str(source), "remote", "get-url", "origin")
         try:
-            matches = origin.startswith("https://") and parse_repository(origin).key.casefold() == repository.casefold()
+            matches = origin.startswith("https://") and parse_repository(origin).key.casefold() == reference.key.casefold()
         except ValueError:
             matches = False
         if not matches:
@@ -492,9 +507,9 @@ def _sync(repository, asset_patterns, last, branch=None, source_only=False, repo
     if branch and current_branch != branch:
         raise RuntimeError(f"{source} is on {current_branch}, expected {branch}; refusing to switch it")
     selected_branch = branch or current_branch
-    if branch:
+    if branch or migrated:
         fetch_args = ["-C", str(source), "fetch", "--force", "origin",
-                      f"refs/heads/{branch}:refs/remotes/origin/{branch}"]
+                      f"refs/heads/{selected_branch}:refs/remotes/origin/{selected_branch}"]
         if not source_only:
             fetch_args.append("--tags")
         run_git(*fetch_args, retry_fetch=True)
@@ -536,7 +551,7 @@ def _sync(repository, asset_patterns, last, branch=None, source_only=False, repo
             if report and isinstance(report.state, dict):
                 report.state.setdefault("warnings", []).append(message)
 
-    selected = select_repository_releases(repository, last, include_prereleases,
+    selected = select_repository_releases(reference.key, last, include_prereleases,
         separate_release_limits=separate_release_limits, stable_last=stable_last,
         prerelease_last=prerelease_last, release_policy=release_policy, on_discovery=remember_types)
     if before_releases is not None:
@@ -563,7 +578,14 @@ def _sync(repository, asset_patterns, last, branch=None, source_only=False, repo
         previous_assets = {}
         if metadata.exists():
             old = json.loads(metadata.read_text(encoding="utf-8"))
-            previous_assets = {asset["name"]: asset["id"] for asset in old.get("assets", [])}
+            # Numeric asset IDs are local to each provider. A pre-move record
+            # must never cause a different host's same-size asset to be skipped.
+            if migrated and (old.get("_sync_repository"), old.get("_sync_remote_id")) == (
+                    reference.key, address_job["remote_id"]):
+                previous_assets = old.get("_sync_downloaded_assets", {})
+            elif not migrated and old.get("_sync_repository", repository) == reference.key:
+                previous_assets = {asset["name"]: asset["id"] for asset in old.get("assets", [])}
+        downloaded_assets = {}
         for asset in release["assets"]:
             if any(fnmatch.fnmatch(asset["name"].lower(), pattern.lower())
                    for pattern in asset_patterns):
@@ -572,6 +594,7 @@ def _sync(repository, asset_patterns, last, branch=None, source_only=False, repo
                     progress.file(release["tag_name"], destination.name, asset["size"])
                 changed = download_asset(asset, destination, previous_assets.get(asset["name"]), progress,
                                          **download_options)
+                downloaded_assets[asset["name"]] = asset["id"]
                 if progress:
                     progress.completed(changed)
                 if changed:
@@ -591,7 +614,14 @@ def _sync(repository, asset_patterns, last, branch=None, source_only=False, repo
             downloaded += 1
             if report:
                 report.downloaded(release["tag_name"], source_zip.name)
-        metadata.write_text(json.dumps(release, indent=2), encoding="utf-8")
+        record = dict(release)
+        for key in ("_sync_repository", "_sync_remote_id", "_sync_downloaded_assets"):
+            record.pop(key, None)
+        if migrated:
+            record["_sync_repository"] = reference.key
+            record["_sync_remote_id"] = address_job["remote_id"]
+            record["_sync_downloaded_assets"] = downloaded_assets
+        metadata.write_text(json.dumps(record, indent=2), encoding="utf-8")
     if progress:
         progress.stage("cleanup", "Finishing release retention")
     # Refresh already removed exactly the folders its confirmed preview covered.
@@ -643,6 +673,7 @@ def load_config():
 def validate_jobs(jobs):
     if not isinstance(jobs, dict):
         raise ValueError(f"Invalid sync configuration: {CONFIG}")
+    addresses = {}
     for repository, job in jobs.items():
         patterns = job.get("asset_patterns") if isinstance(job, dict) else None
         last = job.get("last") if isinstance(job, dict) else None
@@ -671,8 +702,18 @@ def validate_jobs(jobs):
         try:
             resolve_release_limits(job, last=last)
             resolve_release_policy(job)
+            if {"remote_repository", "address_changed_at", "remote_id"} & job.keys():
+                if ("remote_repository" not in job or type(job.get("remote_id")) is not int
+                        or job["remote_id"] <= 0 or not isinstance(job.get("address_changed_at"), str)
+                        or datetime.fromisoformat(job["address_changed_at"]).tzinfo is None):
+                    raise ValueError("Invalid approved sync address")
+            remote = remote_for(repository, job)
         except ValueError:
             raise ValueError(f"Invalid sync configuration for {repository!r}") from None
+        for key in {repository.casefold(), remote.key.casefold()}:
+            if key in addresses:
+                raise ValueError("Multiple configured syncs use the same local or remote repository address")
+            addresses[key] = repository
     return jobs
 
 
@@ -814,6 +855,8 @@ def main():
         return
     try:
         args.repository = parse_repository(args.repository).key
+        if args.command in ("setup", "schedule", "run"):
+            args.repository = _configured_repository(args.repository)
     except ValueError as error:
         parser.error(str(error))
     if args.command == "run-saved":

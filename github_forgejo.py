@@ -11,7 +11,7 @@ import urllib.request
 from urllib.parse import urljoin, urlsplit
 
 from github_https import ssl_context
-from github_sources import Repository, parse_repository, validate_hostname
+from github_sources import GITHUB_HOST, Repository, parse_repository, validate_hostname
 
 
 MAX_REDIRECTS = 5
@@ -114,6 +114,21 @@ class _PublicHTTPSHandler(urllib.request.HTTPSHandler):
                             check_hostname=self._check_hostname)
 
 
+class RepositoryRedirect(ValueError):
+    """A blocked API redirect with an optional, unverified public address hint."""
+
+    def __init__(self, request, location):
+        super().__init__("The repository API redirected to a different host")
+        self.suggested_url = None
+        reference = getattr(request, "_forgejo_reference", None)
+        if reference is not None and reference.provider == "forgejo":
+            try:
+                target = _redirect_target(reference, request.full_url, location)
+            except ValueError:
+                return
+            self.suggested_url = target.web_url
+
+
 class _PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
     max_repeats = MAX_REDIRECTS
     max_redirections = MAX_REDIRECTS
@@ -123,7 +138,9 @@ class _PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
         self.allow_cross_host = allow_cross_host
 
     def redirect_request(self, request, response, code, message, headers, new_url):
-        host = validate_public_url(new_url, expected_host=None if self.allow_cross_host else self.initial_host)
+        host = validate_public_url(new_url)
+        if not self.allow_cross_host and host != self.initial_host:
+            raise RepositoryRedirect(request, headers.get("Location") or headers.get("URI") or new_url)
         redirected = super().redirect_request(request, response, code, message, headers, new_url)
         if redirected is not None and request.get_method() == "HEAD":
             redirected.method = "HEAD"
@@ -155,6 +172,20 @@ class _PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
+class _InspectRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Return the first redirect unopened. The caller inspects headers and closes it."""
+
+    def http_error_302(self, request, response, code, message, headers):
+        return response
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _public_opener(redirect_handler):
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _PublicHTTPSHandler(context=ssl_context()), redirect_handler)
+
+
 def urlopen(request, *, timeout, allow_cross_host_redirects=False):
     """Read public HTTPS only, checking every redirect and every DNS connection.
 
@@ -169,17 +200,18 @@ def urlopen(request, *, timeout, allow_cross_host_redirects=False):
     if not isinstance(request, urllib.request.Request) or request.get_method() not in {"GET", "HEAD"}:
         raise ValueError("Repository requests support GET or HEAD only")
     host = validate_public_url(request.full_url)
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}), _PublicHTTPSHandler(context=ssl_context()),
-        _PublicRedirectHandler(host, allow_cross_host_redirects))
+    opener = _public_opener(_PublicRedirectHandler(host, allow_cross_host_redirects))
     return opener.open(request, timeout=timeout)
 
 
 def _read_json(reference, url, deadline, limit):
+    service = "GitHub" if reference.provider == "github" else "Forgejo/Gitea"
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise RuntimeError("Repository compatibility check timed out; try again")
     request = urllib.request.Request(url, headers=reference.headers)
+    if reference.provider == "forgejo":
+        request._forgejo_reference = reference
     try:
         with urlopen(request, timeout=min(10, remaining)) as response:
             chunks, length = [], 0
@@ -197,14 +229,14 @@ def _read_json(reference, url, deadline, limit):
     except urllib.error.HTTPError as error:
         status = error.code
         error.close()
-        raise RuntimeError(f"{reference.host} could not verify a public Forgejo/Gitea repository "
+        raise RuntimeError(f"{reference.host} could not verify a public {service} repository "
                            f"(HTTP {status}); check the URL and try again") from None
     except (urllib.error.URLError, TimeoutError, OSError):
-        raise RuntimeError(f"Could not reach {reference.host} to verify Forgejo/Gitea compatibility; try again") from None
+        raise RuntimeError(f"Could not reach {reference.host} to verify {service} compatibility; try again") from None
     except (json.JSONDecodeError, UnicodeDecodeError):
-        raise ValueError(f"{reference.host} did not return valid Forgejo/Gitea API metadata") from None
+        raise ValueError(f"{reference.host} did not return valid {service} API metadata") from None
     if not isinstance(value, dict):
-        raise ValueError(f"{reference.host} did not return valid Forgejo/Gitea API metadata")
+        raise ValueError(f"{reference.host} did not return valid {service} API metadata")
     return value
 
 
@@ -224,6 +256,12 @@ def detect_repository(reference):
                                 r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", version)):
         raise ValueError(f"{reference.host} does not expose a supported Forgejo/Gitea version API")
     metadata = _read_json(reference, reference.api_url, deadline, MAX_REPOSITORY_BYTES)
+    _check_identity(reference, metadata)
+    return {**metadata, "provider": "forgejo", "compatible_family": "forgejo-gitea", "server_version": version}
+
+
+def _check_identity(reference, metadata):
+    service = "GitHub" if reference.provider == "github" else "Forgejo/Gitea"
     owner = metadata.get("owner")
     login = (owner.get("login") or owner.get("username")) if isinstance(owner, dict) else None
     if (type(metadata.get("id")) is not int or metadata["id"] <= 0
@@ -231,12 +269,102 @@ def detect_repository(reference):
             or not isinstance(metadata.get("name"), str) or metadata["name"].casefold() != reference.name.casefold()
             or not isinstance(metadata.get("full_name"), str) or metadata["full_name"].casefold() != reference.slug.casefold()
             or not isinstance(login, str) or login.casefold() != reference.owner.casefold()):
-        raise ValueError(f"{reference.host} did not identify the requested repository as public Forgejo/Gitea content")
+        raise ValueError(f"{reference.host} did not identify the requested repository as public {service} content")
     clone_url = metadata.get("clone_url")
     try:
         validate_public_url(clone_url, expected_host=reference.host)
-        if urlsplit(clone_url).path.casefold() != ("/" + reference.slug + ".git").casefold() or urlsplit(clone_url).query:
+        if clone_url.casefold() != reference.clone_url.casefold():
             raise ValueError("Unexpected repository clone URL")
     except ValueError:
         raise ValueError(f"{reference.host} returned a clone URL that does not match this repository") from None
-    return {**metadata, "provider": "forgejo", "compatible_family": "forgejo-gitea", "server_version": version}
+
+
+def verify_destination(reference):
+    """Independently verify the proposed public repository before review or approval."""
+    reference = reference if isinstance(reference, Repository) else parse_repository(reference)
+    if reference.provider == "forgejo":
+        return detect_repository(reference)
+    metadata = _read_json(reference, reference.api_url, time.monotonic() + DETECTION_SECONDS,
+                          MAX_REPOSITORY_BYTES)
+    _check_identity(reference, metadata)
+    return {**metadata, "provider": "github"}
+
+
+def _redirect_target(reference, source, location, deadline=None):
+    """Recognize repository routes only. Never save or reuse arbitrary Location URLs."""
+    if (not location or len(location) > 2048 or not location.isascii()
+            or any(ord(c) <= 32 or ord(c) == 127 for c in location)
+            or any(c in location for c in "\\#%") or location.startswith("///")
+            or any(part in {".", ".."} for part in location.split("/"))):
+        raise ValueError("The server did not provide a safe repository redirect.")
+    if location.startswith("/"):
+        location = urljoin(source, location)
+    host = validate_public_url(location)
+    parts = urlsplit(location)
+    path = parts.path.removesuffix("/")
+    releases = source == reference.release_page_url(1)
+    if "?" in location and not (releases and parts.query == urlsplit(source).query):
+        raise ValueError("The server redirect includes unexpected query parameters.")
+    if releases:
+        path = path.removesuffix("/releases")
+    if host == "api.github.com":
+        match = re.fullmatch(r"/repos/([^/]+)/([^/]+)", path)
+        if match:
+            return Repository(GITHUB_HOST, *match.groups())
+        # GitHub renames frequently point to a stable numeric ID on the same
+        # API host. Resolve just that known route, checking the returned ID.
+        numeric = re.fullmatch(r"/repositories/([1-9][0-9]{0,19})", path)
+        if numeric and reference.provider == "github" and deadline is not None:
+            metadata = _read_json(reference, f"https://api.github.com{path}", deadline, MAX_REPOSITORY_BYTES)
+            name = metadata.get("full_name")
+            if metadata.get("id") == int(numeric[1]) and isinstance(name, str) and name.count("/") == 1:
+                target = Repository(GITHUB_HOST, *name.split("/"))
+                _check_identity(target, metadata)
+                return target
+    elif host == GITHUB_HOST:
+        match = re.fullmatch(r"/([^/]+)/([^/]+)", path)
+        if match:
+            return Repository(GITHUB_HOST, match[1], match[2].removesuffix(".git"))
+    else:
+        match = re.fullmatch(r"/api/v1/repos/([^/]+)/([^/]+)", path)
+        if match:
+            return Repository(host, *match.groups())
+        if ((path == "/api/v1/version" and urlsplit(source).path == path)
+                or path.casefold() == "/" + reference.slug.casefold()):
+            return Repository(host, reference.owner, reference.name)
+    raise ValueError("The redirect did not identify a supported repository. Enter its new HTTPS address manually.")
+
+
+def discover_redirect(reference):
+    """Check the current API without following a redirect to another host.
+
+    The returned address is only a suggestion. The caller must verify it
+    independently and require user approval before using it for a sync.
+    """
+    reference = reference if isinstance(reference, Repository) else parse_repository(reference)
+    deadline = time.monotonic() + DETECTION_SECONDS
+    urls = [reference.api_url]
+    if reference.provider == "forgejo":
+        urls.extend([f"https://{reference.host}/api/v1/version", reference.release_page_url(1)])
+    opener = _public_opener(_InspectRedirectHandler())
+    for url in urls:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError("Checking for a repository redirect timed out. Try again.")
+        request = urllib.request.Request(url, headers=reference.headers)
+        try:
+            with opener.open(request, timeout=min(10, remaining)) as response:
+                if response.code not in {301, 302, 303, 307, 308}:
+                    continue
+                location = response.headers.get("Location") or response.headers.get("URI")
+        except urllib.error.HTTPError as error:
+            error.close()
+            if error.code in {404, 410}:
+                continue
+            raise RuntimeError(f"Could not check {reference.host} for a redirect (HTTP {error.code}).") from None
+        except (OSError, http.client.HTTPException):
+            raise RuntimeError(f"Could not reach {reference.host} to check for a repository redirect.") from None
+        target = _redirect_target(reference, url, location, deadline)
+        if target.key.casefold() != reference.key.casefold():
+            return target
+    raise ValueError("No repository move was detected. Enter the new HTTPS address manually.")

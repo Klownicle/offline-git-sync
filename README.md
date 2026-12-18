@@ -80,6 +80,7 @@ The default selection is the latest five releases across all types, every **240 
 | Dashboard control | What happens |
 | --- | --- |
 | **Manage sync** | Change the schedule, selected release types, grouping rules, and shared or separate limits. Saving does not itself run a sync or delete files. Archived syncs stay archived when settings are saved. |
+| **Change sync address** | Choose **Check for redirect** or enter a new public HTTPS repository URL. Review the current and proposed addresses and approve only a destination you trust. Your checkout, downloads, schedule, and settings stay in place. The next sync uses the approved address. |
 | **Check for new types** | Read the repository’s current release metadata and show discovered types and example tags. Previously seen types remain visible if temporarily unavailable. |
 | **Asset patterns** | Add, edit, or remove filename patterns. Save them to affect future downloads; changing a pattern does not delete existing files. |
 | **Asset Preview** | Fetch release metadata using the type selection, rules, and limits currently shown in the editor, then highlight assets matching any entered filename pattern. It does not download them or save settings. |

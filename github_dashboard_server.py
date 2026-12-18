@@ -21,7 +21,8 @@ import github_asset_preview as asset_preview
 import github_progress as progress
 import github_refresh as release_refresh
 import github_delete as sync_delete
-from github_sources import parse_repository
+import github_address as sync_address
+from github_sources import parse_repository, remote_for
 
 
 IDLE_SECONDS = 600
@@ -56,12 +57,13 @@ def code_version(directory=None):
     for name in ("github_dashboard.py", "github_management.py", "github_storage.py",
                  "github_dashboard_server.py", "github_sync.py", "github_progress.py",
                  "github_asset_preview.py", "github_sources.py", "github_asset_history.py", "github_forgejo.py",
-                 "github_releases.py", "github_refresh.py", "github_release_catalog.py", "github_delete.py"):
+                 "github_releases.py", "github_refresh.py", "github_release_catalog.py", "github_delete.py",
+                 "github_address.py", "github_origin.py"):
         digest.update(name.encode("utf-8") + b"\0")
         try:
             content = (directory / name).read_bytes()
         except FileNotFoundError:
-            if name not in {"github_storage.py", "github_progress.py", "github_asset_preview.py", "github_sources.py", "github_asset_history.py", "github_forgejo.py", "github_releases.py", "github_refresh.py", "github_release_catalog.py", "github_delete.py"}:
+            if name not in {"github_storage.py", "github_progress.py", "github_asset_preview.py", "github_sources.py", "github_asset_history.py", "github_forgejo.py", "github_releases.py", "github_refresh.py", "github_release_catalog.py", "github_delete.py", "github_address.py", "github_origin.py"}:
                 raise
             content = b"<not-installed>"
         digest.update(content + b"\0")
@@ -87,6 +89,7 @@ class DashboardServer(ThreadingHTTPServer):
         self.last_request = time.monotonic()
         self.schedule_cache = {}
         self.add_reviews = {}
+        self.address_reviews = {}
         self.cache_lock = threading.Lock()
         self.action_lock = threading.Lock()
         self.preview_lock = threading.Lock()
@@ -127,8 +130,8 @@ class DashboardServer(ThreadingHTTPServer):
         with ThreadPoolExecutor(max_workers=4) as pool:
             for row, result in zip(data["rows"], pool.map(schedule, data["rows"])):
                 row["schedule"] = result
-                row["first_sync"] = release_refresh.progress_snapshot(
-                    self.base, row["repository"], row.get("first_sync"))
+                row["first_sync"] = dashboard.current_progress(row["config"], release_refresh.progress_snapshot(
+                    self.base, row["repository"], row.get("first_sync")))
         return data
 
     def progress_snapshot(self):
@@ -136,14 +139,20 @@ class DashboardServer(ThreadingHTTPServer):
         config = self.base / "sync-config.json"
         jobs = json.loads(config.read_text(encoding="utf-8")) if config.exists() else {}
         return {"generated_at": dashboard.now(), "progress": {
-            repository: release_refresh.progress_snapshot(
-                self.base, repository, progress.snapshot(self.base, repository)) for repository in jobs}}
+            repository: dashboard.current_progress(job, release_refresh.progress_snapshot(
+                self.base, repository, progress.snapshot(self.base, repository))) for repository, job in jobs.items()}}
 
     def asset_preview(self, body):
         if not isinstance(body, dict):
             raise ValueError("Expected a JSON object")
         channel = {key: body[key] for key in RELEASE_OPTIONS if key in body}
-        return asset_preview.preview(body.get("repository"), body.get("last"),
+        repository = body.get("repository")
+        config = self.base / "sync-config.json"
+        if isinstance(repository, str) and config.is_file():
+            job = json.loads(config.read_text(encoding="utf-8")).get(repository)
+            if job and "remote_repository" in job:
+                repository = remote_for(repository, job).key
+        return asset_preview.preview(repository, body.get("last"),
                                      body.get("source_only", False), **channel)
 
     def release_types(self, body):
@@ -154,6 +163,7 @@ class DashboardServer(ThreadingHTTPServer):
         job = jobs.get(repository)
         options = {key: body[key] for key in RELEASE_OPTIONS if key in body}
         if job is not None:
+            repository = remote_for(repository, job).key
             defaults = {"release_policy": job.get("release_policy"),
                         "include_prereleases": job.get("include_prereleases", True),
                         "separate_release_limits": job.get("separate_release_limits", False),
@@ -206,7 +216,12 @@ class DashboardServer(ThreadingHTTPServer):
             return self.release_types(body)
         if action == "add-preview":
             return self.review_add(body)
-        if action == "add":
+        if action == "address-preview":
+            return sync_address.preview(self.address_reviews, repository, body.get("address", ""))
+        if action == "address-approve":
+            result = sync_address.approve(self.address_reviews, repository, body.get("token"))
+            message = f"Sync address updated to {result['new_url']}. The next sync will use this address."
+        elif action == "add":
             result = self.confirmed_add(body)
             repository = result["repository"]
             message = ("Sync added. The first sync was launched in the background."

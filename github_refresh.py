@@ -18,7 +18,7 @@ import github_management as management
 import github_progress as progress
 from github_releases import (classify_releases, resolve_include_prereleases,
                              resolve_release_limits, resolve_release_policy)
-from github_sources import parse_repository
+from github_sources import parse_repository, remote_for
 
 
 PREVIEW_SECONDS = 900
@@ -126,7 +126,7 @@ def _preview(sync, repository, job, issued, selected=None, *, with_stamps=False)
     limits = resolve_release_limits(job, last=job["last"])
     policy = resolve_release_policy(job)
     if selected is None:
-        selected = sync.select_repository_releases(repository, job["last"], include_prereleases,
+        selected = sync.select_repository_releases(remote_for(repository, job).key, job["last"], include_prereleases,
                                                     release_policy=policy, **limits)
     if not selected:
         raise ValueError("No releases match the saved release channel. Nothing was deleted.")
@@ -341,7 +341,7 @@ def _run_request(sync, repository, request):
         report = dashboard.Report(sync.BASE, repository, job, sync.emit)
         report.start()
         sync._sync(repository, job["asset_patterns"], job["last"], job.get("branch"), False,
-            report, tracker, include_prereleases=resolve_include_prereleases(job),
+            report, tracker, address_job=job, include_prereleases=resolve_include_prereleases(job),
             release_policy=resolve_release_policy(job), **resolve_release_limits(job, last=job["last"]),
             before_releases=lambda selected: _delete(sync, repository, job, request["token"],
                                                      selected, report, result))

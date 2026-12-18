@@ -8,6 +8,8 @@
 !/LICENSE
 !/requirements.txt
 !/install.py
+!/github_address.py
+!/github_origin.py
 !/github_asset_history.py
 !/github_asset_preview.py
 !/github_dashboard.py

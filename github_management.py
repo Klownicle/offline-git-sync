@@ -21,7 +21,7 @@ import uuid
 import xml.etree.ElementTree as ET
 
 import github_dashboard as dashboard
-from github_sources import parse_repository
+from github_sources import parse_repository, remote_for
 import github_forgejo as forgejo
 
 
@@ -588,7 +588,7 @@ def _prepare_add(repository, asset_patterns, every_minutes, last, branch=None,
 
 def _validate_add(sync, jobs, repository, job):
     for existing in jobs:
-        if existing.casefold() == repository.casefold():
+        if repository.casefold() in {existing.casefold(), remote_for(existing, jobs[existing]).key.casefold()}:
             raise ValueError("This repository already has a sync, including archived syncs")
         if task_name(existing).casefold() == task_name(repository).casefold():
             raise ValueError(f"Scheduled task name conflicts with the existing sync {existing}")
@@ -813,11 +813,11 @@ def configure_sync(repository, asset_patterns, every_minutes, last, branch=None,
     validate_settings(every_minutes, last, start_time)
     if include_prereleases is not None and type(include_prereleases) is not bool:
         raise ValueError("Include prereleases must be true or false")
-    reference = parse_repository(repository, allow_url=False)
-    if reference.provider != "github":
-        forgejo.detect_repository(reference)
     with _locked(repository) as sync:
         jobs = sync.load_config() if sync.CONFIG.exists() else {}
+        reference = remote_for(repository, jobs.get(repository))
+        if reference.provider != "github":
+            forgejo.detect_repository(reference)
         other_jobs = {key: value for key, value in jobs.items() if key != repository}
         for existing in other_jobs:
             if existing.casefold() == repository.casefold():

@@ -164,6 +164,15 @@ def is_repository_key(value):
         return False
 
 
+def remote_for(repository, job):
+    """Resolve an approved remote without changing the local folder/task key."""
+    key = job.get("remote_repository", repository) if job else repository
+    remote = parse_repository(key, allow_url=False)
+    if remote.key != key:
+        raise ValueError("Saved remote repository must be a canonical repository key")
+    return remote
+
+
 def _forgejo_asset_url(repository, value):
     if (not isinstance(value, str) or not value or "\\" in value
             or any(ord(character) < 32 or ord(character) == 127 for character in value)):
