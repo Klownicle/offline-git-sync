@@ -104,6 +104,16 @@ Refresh removes the complete listed release folders, including their assets, sou
 
 For cleanup and refresh, a changed configuration or file can invalidate the preview. Generate a new preview before confirming. Local cleanup and **Refresh Assets** remain available on archived syncs; **Refresh releases** does not. These operations require write/delete access to the installation’s release folders under the Windows account running the helper; no administrator elevation is requested by the app.
 
+## Change a sync address
+
+When a repository moves, use **Check for redirect** on the failed row or open **Manage sync → Change sync address**. The dashboard checks the old API for a recognized redirect and verifies the proposed public GitHub or Forgejo/Gitea repository. If the old server is offline or the redirect is unclear, enter the full new HTTPS repository URL and choose **Review address**.
+
+Compare the host, owner, project, and branch. Confirm the move with the publisher if you are unsure who controls the new address. **Cancel** leaves the sync unchanged. The review expires after 15 minutes. **Approve address change** checks the destination again and updates the saved address and the checkout’s Git origin. The dashboard refuses a duplicate destination or a checkout whose origin does not match the saved address.
+
+The existing folder paths and Windows task name keep their original names. The schedule, selected branch, saved patterns, release settings, and history stay in place. You can use either the original key or the new address with `run-saved`. Archived syncs stay archived.
+
+Approval does not start a sync or remove files. The next active run uses the approved repository. It can update the checkout and apply the usual release retention rules. Matching assets may download again because different hosts can reuse release asset IDs. If the existing branch is absent on the new host, the sync stops without switching branches.
+
 ## Delete a sync
 
 In **Manage sync**, choose **Delete sync**. The confirmation starts with **Also delete local files** unchecked every time you open it, including when changing repositories. Click **Preview deletion**, review the paths, and explicitly confirm:
@@ -169,6 +179,7 @@ Do not configure the same repository in two separate installations under the sam
 | “Scheduled task action is not uniquely owned by this sync” | Expand **Scheduled task details** in the pattern editor. Compare the actual action with the expected script, interpreter, and repository in Task Scheduler. Unsaved pattern edits are retained. Do not overwrite a task belonging to something else. |
 | A network or rate-limit error | Check the host and connection, use a less frequent schedule, and wait for the host's rate-limit window. Browser sign-in does not raise this app's API allowance. Temporary Git fetch interruptions receive two retries; clone failures and interrupted download bodies may require the next sync. |
 | A certificate error | Check the PC's time, trusted certificates, and any network interception. Do not disable TLS verification as a workaround. |
+| The repository API redirected to a different host | Choose **Check for redirect** and [review the new address](#change-a-sync-address). A scheduled sync cannot approve its own move. |
 | LFS is unavailable or incomplete | Install current Git LFS and check `git lfs version`. A missing server object must be restored by its publisher; normal source/release downloads can still succeed with a warning. |
 | Source update refuses local changes or the branch differs | Preserve your work and inspect the checkout. The tool does not automatically discard conflicting local edits or switch an existing checkout to a different branch. |
 | Cleanup skips files | The files could not be verified as this sync's release data, or changed after preview. Inspect them and make a fresh preview; do not assume every folder is safe to delete. |
