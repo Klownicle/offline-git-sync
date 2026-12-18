@@ -32,6 +32,7 @@ function clearReleaseRefreshPreview(){}
 function updateReleaseRefreshAvailability(){}
 function previewReleaseRefresh(){}
 function clearDeleteSyncPreview(){}
+function clearAddressReview(){}
 function closeDeleteSync(){}
 function openDeleteSync(){}
 function clearAddSyncReview(){}
